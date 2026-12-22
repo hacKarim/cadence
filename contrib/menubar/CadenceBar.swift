@@ -1,0 +1,477 @@
+// CadenceBar: a macOS menu bar app that runs `cadence daemon` and shows what it is doing.
+//
+//   - The icon says whether cadence is idle, running a workflow, or waiting for your approval (with a count).
+//   - Runs waiting for approval can be approved, rejected or read from the menu.
+//   - The daemon is a child of the app: quit the app and nothing is scheduled any more.
+//
+// Build: contrib/menubar/build.sh (no Xcode project needed).
+import AppKit
+import Foundation
+
+// MARK: - Configuration
+
+let home = FileManager.default.homeDirectoryForCurrentUser.path
+let cadenceDir = home + "/.cadence"
+let workflowsDir = cadenceDir + "/workflows"
+let daemonLog = cadenceDir + "/daemon.log"
+/// Folder opened by "Open ready folder" (set CADENCEBAR_READY to change it).
+let readyDir = ProcessInfo.processInfo.environment["CADENCEBAR_READY"]
+    ?? home + "/Code/instagram-harness/video/missions/instagram-reels/ready"
+/// Launched from Finder or at login, an app gets a bare PATH: cadence, claude, node and adb live in Homebrew.
+let toolPath = [home + "/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+                "/usr/bin", "/bin", "/usr/sbin", "/sbin"].joined(separator: ":")
+
+func cadenceBinary() -> String {
+    for p in ["/opt/homebrew/bin/cadence", "/usr/local/bin/cadence", home + "/go/bin/cadence"]
+    where FileManager.default.isExecutableFile(atPath: p) { return p }
+    return "cadence"
+}
+
+func toolEnv() -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = toolPath
+    return env
+}
+
+/// Runs cadence with arguments and returns its combined output (blocking; call off the main thread).
+@discardableResult
+func cadence(_ args: [String]) -> (status: Int32, output: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: cadenceBinary())
+    p.arguments = args
+    p.environment = toolEnv()
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return (-1, "could not start cadence: \(error)") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+// MARK: - Model
+
+struct Run {
+    let id: Int
+    let workflow: String
+    let status: String
+    let started: String
+}
+
+/// Parses `cadence runs`: "13    ig-jeu    blocked    33.8s    2026-12-23 00:36".
+func parseRuns(_ text: String) -> [Run] {
+    text.split(separator: "\n").compactMap { line in
+        let f = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard f.count >= 4, let id = Int(f[0]) else { return nil }
+        let started = f.count >= 6 ? f[f.count - 2] + " " + f[f.count - 1] : ""
+        return Run(id: id, workflow: f[1], status: f[2], started: started)
+    }
+}
+
+struct Schedule {
+    let workflow: String
+    let description: String
+    let next: Date?
+}
+
+/// Reads name, description, schedule and timezone from each workflow file (a light scan, not a full YAML parse).
+func readSchedules() -> [Schedule] {
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: workflowsDir)) ?? []
+    var out: [Schedule] = []
+    for f in files.sorted() where f.hasSuffix(".yaml") || f.hasSuffix(".yml") {
+        guard let text = try? String(contentsOfFile: workflowsDir + "/" + f, encoding: .utf8) else { continue }
+        func top(_ key: String) -> String? {
+            for line in text.split(separator: "\n") where line.hasPrefix(key + ":") {
+                var v = line.dropFirst(key.count + 1).trimmingCharacters(in: .whitespaces)
+                if let hash = v.range(of: " #") { v = String(v[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces) }
+                return v.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            }
+            return nil
+        }
+        guard let spec = top("schedule"), !spec.isEmpty else { continue }
+        let tz = top("timezone").flatMap { TimeZone(identifier: $0) } ?? .current
+        out.append(Schedule(workflow: top("name") ?? f, description: top("description") ?? "",
+                            next: nextFire(spec, tz: tz)))
+    }
+    return out.sorted { ($0.next ?? .distantFuture) < ($1.next ?? .distantFuture) }
+}
+
+/// Next time a six-field cron spec (sec min hour dom month dow) fires. Supports numbers, *, lists, ranges and steps.
+func nextFire(_ spec: String, tz: TimeZone, from: Date = Date()) -> Date? {
+    let parts = spec.split(separator: " ").map(String.init)
+    guard parts.count == 6 else { return nil }
+    func set(_ s: String, _ lo: Int, _ hi: Int) -> Set<Int>? {
+        var r = Set<Int>()
+        for item in s.split(separator: ",").map(String.init) {
+            var base = item, step = 1
+            if let slash = item.firstIndex(of: "/") {
+                base = String(item[..<slash]); step = Int(item[item.index(after: slash)...]) ?? 1
+            }
+            var a = lo, b = hi
+            if base != "*" {
+                let ab = base.split(separator: "-").compactMap { Int($0) }
+                guard !ab.isEmpty else { return nil }
+                a = ab[0]; b = ab.count > 1 ? ab[1] : (item.contains("/") ? hi : ab[0])
+            }
+            for v in stride(from: a, through: b, by: max(step, 1)) { r.insert(v == 7 && hi == 6 ? 0 : v) }
+        }
+        return r
+    }
+    guard let sec = set(parts[0], 0, 59), let min = set(parts[1], 0, 59), let hour = set(parts[2], 0, 23),
+          let dom = set(parts[3], 1, 31), let mon = set(parts[4], 1, 12), let dow = set(parts[5], 0, 6) else { return nil }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = tz
+    var t = cal.date(bySetting: .nanosecond, value: 0, of: from.addingTimeInterval(1)) ?? from
+    // Walk minute by minute (at most ~1 year); cadence specs here fire on whole minutes or seconds lists.
+    let limit = from.addingTimeInterval(366 * 24 * 3600)
+    t = cal.date(from: cal.dateComponents([.year, .month, .day, .hour, .minute], from: t)) ?? t
+    while t < limit {
+        let c = cal.dateComponents([.month, .day, .hour, .minute, .weekday], from: t)
+        if mon.contains(c.month!) && dom.contains(c.day!) && dow.contains(c.weekday! - 1)
+            && hour.contains(c.hour!) && min.contains(c.minute!) {
+            for s in sec.sorted() {
+                let d = t.addingTimeInterval(TimeInterval(s))
+                if d > from { return d }
+            }
+        }
+        t = t.addingTimeInterval(60)
+    }
+    return nil
+}
+
+// MARK: - App
+
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let menu = NSMenu()
+    var daemon: Process?
+    var runs: [Run] = []
+    var schedules: [Schedule] = []
+    var notified = Set<Int>()
+    var busy: [Int: String] = [:]          // run id -> "approving" / "rejecting"
+    var timer: Timer?
+    let defaults = UserDefaults.standard
+    let queue = DispatchQueue(label: "cadencebar")
+
+    var schedulingOn: Bool {
+        get { defaults.object(forKey: "schedulingOn") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "schedulingOn") }
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        menu.delegate = self
+        item.menu = menu
+        // Runs blocked before the app started are already known: notify only for new ones.
+        let first = parseRuns(cadence(["runs"]).output)
+        notified = Set(first.filter { $0.status == "blocked" }.map(\.id))
+        if schedulingOn { startDaemon() }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    func applicationWillTerminate(_ n: Notification) { stopDaemon() }
+
+    // MARK: daemon
+
+    func startDaemon() {
+        guard daemon == nil || daemon?.isRunning == false else { return }
+        if alreadyRunningElsewhere() {
+            alert("A cadence daemon is already running", "Another `cadence daemon` (a terminal or launchd) is running. Stop it first so two schedulers do not fire the same workflow.")
+            schedulingOn = false
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: cadenceBinary())
+        p.arguments = ["daemon"]
+        p.environment = toolEnv()
+        p.currentDirectoryURL = URL(fileURLWithPath: home)
+        if !FileManager.default.fileExists(atPath: daemonLog) {
+            FileManager.default.createFile(atPath: daemonLog, contents: nil)
+        }
+        if let log = FileHandle(forWritingAtPath: daemonLog) {
+            log.seekToEndOfFile()
+            log.write("\n--- started by CadenceBar \(Date()) ---\n".data(using: .utf8)!)
+            p.standardOutput = log
+            p.standardError = log
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.daemon === proc && self.schedulingOn && proc.terminationReason != .exit {
+                    self.daemon = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.startDaemon() }   // crashed: restart
+                }
+                self.render()
+            }
+        }
+        do { try p.run(); daemon = p } catch { alert("Could not start cadence", "\(error)") }
+        render()
+    }
+
+    func stopDaemon() {
+        guard let p = daemon, p.isRunning else { daemon = nil; return }
+        daemon = nil
+        p.terminate()       // SIGTERM: cadence stops between steps
+        p.waitUntilExit()
+        render()
+    }
+
+    func alreadyRunningElsewhere() -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", "^([^ ]*/)?cadence daemon( |$)"]   // the cadence binary itself, not a shell mentioning it
+        let pipe = Pipe(); p.standardOutput = pipe
+        try? p.run(); p.waitUntilExit()
+        let pids = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .split(separator: "\n").compactMap { Int32($0) }
+        return pids.contains { $0 != daemon?.processIdentifier }
+    }
+
+    var daemonRunning: Bool { daemon?.isRunning == true }
+
+    // MARK: state
+
+    func refresh() {
+        queue.async {
+            let r = parseRuns(cadence(["runs"]).output)
+            let s = readSchedules()
+            DispatchQueue.main.async {
+                self.runs = r
+                self.schedules = s
+                for run in r where run.status == "blocked" && !self.notified.contains(run.id) {
+                    self.notified.insert(run.id)
+                    self.notify("\(run.workflow) is waiting for you", "Run \(run.id) needs your approval. Open the cadence menu.")
+                }
+                self.render()
+            }
+        }
+    }
+
+    var blocked: [Run] { runs.filter { $0.status == "blocked" } }
+    var running: [Run] { runs.filter { $0.status == "running" } }
+
+    func render() {
+        guard let button = item.button else { return }
+        let symbol: String
+        var title = ""
+        if !blocked.isEmpty {
+            symbol = "bell.badge.fill"; title = " \(blocked.count)"
+        } else if !running.isEmpty || !busy.isEmpty {
+            symbol = "arrow.triangle.2.circlepath"
+        } else if daemonRunning {
+            symbol = "clock"
+        } else {
+            symbol = "pause.circle"
+        }
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "cadence")
+        img?.isTemplate = true
+        button.image = img
+        button.title = title
+        button.imagePosition = .imageLeading
+        button.toolTip = daemonRunning ? "cadence: scheduling on" : "cadence: scheduling off"
+    }
+
+    // MARK: menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let df = DateFormatter(); df.dateFormat = "EEE d MMM HH:mm"
+
+        header(menu, daemonRunning ? "Scheduling on" : "Scheduling off")
+        let toggle = NSMenuItem(title: daemonRunning ? "Pause scheduling" : "Start scheduling",
+                                action: #selector(toggleDaemon), keyEquivalent: "")
+        toggle.target = self
+        menu.addItem(toggle)
+        menu.addItem(.separator())
+
+        header(menu, blocked.isEmpty ? "Nothing waiting for you" : "Waiting for you (\(blocked.count))")
+        for run in blocked {
+            let m = NSMenuItem(title: "\(run.workflow)  #\(run.id)  ·  \(run.started)", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            if let state = busy[run.id] {
+                sub.addItem(disabled(state + "…"))
+            } else {
+                sub.addItem(action("Approve", #selector(approve(_:)), run.id))
+                sub.addItem(action("Reject", #selector(reject(_:)), run.id))
+            }
+            sub.addItem(.separator())
+            sub.addItem(action("Show details", #selector(details(_:)), run.id))
+            sub.addItem(action("Open ready folder", #selector(openReady), run.id))
+            m.submenu = sub
+            menu.addItem(m)
+        }
+        for run in running { menu.addItem(disabled("Running: \(run.workflow) #\(run.id)")) }
+        menu.addItem(.separator())
+
+        header(menu, "Next")
+        for s in schedules.prefix(8) {
+            let when = s.next.map { df.string(from: $0) } ?? "?"
+            let mi = disabled("\(when)   \(s.workflow)")
+            mi.toolTip = s.description
+            menu.addItem(mi)
+        }
+        if schedules.isEmpty { menu.addItem(disabled("No scheduled workflows")) }
+        menu.addItem(.separator())
+
+        header(menu, "Recent")
+        for run in runs.filter({ $0.status != "blocked" }).prefix(5) {
+            let mark = ["succeeded": "✓", "failed": "✗", "running": "…", "skipped": "–"][run.status] ?? "·"
+            let mi = NSMenuItem(title: "\(mark) \(run.workflow) #\(run.id)  ·  \(run.started)",
+                                action: #selector(details(_:)), keyEquivalent: "")
+            mi.target = self; mi.tag = run.id
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+
+        menu.addItem(action("Open ready folder", #selector(openReady), 0))
+        menu.addItem(action("Open workflows folder", #selector(openWorkflows), 0))
+        menu.addItem(action("Open daemon log", #selector(openLog), 0))
+        menu.addItem(.separator())
+        let login = NSMenuItem(title: "Open at login", action: #selector(toggleLogin), keyEquivalent: "")
+        login.target = self
+        login.state = FileManager.default.fileExists(atPath: loginAgentPath) ? .on : .off
+        menu.addItem(login)
+        let quit = NSMenuItem(title: "Quit (stops scheduling)", action: #selector(quit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    func header(_ menu: NSMenu, _ text: String) {
+        let mi = NSMenuItem(title: text, action: nil, keyEquivalent: "")
+        mi.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor])
+        mi.isEnabled = false
+        menu.addItem(mi)
+    }
+    func disabled(_ t: String) -> NSMenuItem { let m = NSMenuItem(title: t, action: nil, keyEquivalent: ""); m.isEnabled = false; return m }
+    func action(_ t: String, _ sel: Selector, _ tag: Int) -> NSMenuItem {
+        let m = NSMenuItem(title: t, action: sel, keyEquivalent: ""); m.target = self; m.tag = tag; return m
+    }
+
+    // MARK: actions
+
+    @objc func toggleDaemon() {
+        if daemonRunning { schedulingOn = false; stopDaemon() } else { schedulingOn = true; startDaemon() }
+    }
+
+    @objc func approve(_ sender: NSMenuItem) {
+        let id = sender.tag
+        guard let run = runs.first(where: { $0.id == id }) else { return }
+        let a = NSAlert()
+        a.messageText = "Approve \(run.workflow) #\(id)?"
+        a.informativeText = "The step that was waiting runs now. Read “Show details” first if you have not."
+        a.addButton(withTitle: "Approve"); a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        answer(id, "approve", "approving", run.workflow)
+    }
+
+    @objc func reject(_ sender: NSMenuItem) {
+        guard let run = runs.first(where: { $0.id == sender.tag }) else { return }
+        answer(sender.tag, "reject", "rejecting", run.workflow)
+    }
+
+    func answer(_ id: Int, _ verb: String, _ state: String, _ workflow: String) {
+        busy[id] = state
+        render()
+        queue.async {
+            let r = cadence([verb, String(id)])
+            DispatchQueue.main.async {
+                self.busy[id] = nil
+                let ok = r.status == 0
+                self.notify("\(workflow) #\(id): \(ok ? verb + "d" : verb + " failed")",
+                            String(r.output.suffix(180)).trimmingCharacters(in: .whitespacesAndNewlines))
+                if !ok { self.showText("cadence \(verb) \(id)", r.output) }
+                self.refresh()
+            }
+        }
+    }
+
+    @objc func details(_ sender: NSMenuItem) {
+        let id = sender.tag
+        queue.async {
+            let r = cadence(["logs", String(id)])
+            DispatchQueue.main.async { self.showText("cadence run #\(id)", r.output) }
+        }
+    }
+
+    @objc func openReady() { open(readyDir) }
+    @objc func openWorkflows() { open(workflowsDir) }
+    @objc func openLog() { open(daemonLog) }
+    func open(_ path: String) { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+
+    @objc func quit() { NSApp.terminate(nil) }
+
+    // MARK: login item (a LaunchAgent that opens the app once at login; it does not keep it alive)
+
+    var loginAgentPath: String { home + "/Library/LaunchAgents/com.cadence.menubar.plist" }
+
+    @objc func toggleLogin() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: loginAgentPath) {
+            try? fm.removeItem(atPath: loginAgentPath)
+            return
+        }
+        let plist: [String: Any] = [
+            "Label": "com.cadence.menubar",
+            "ProgramArguments": ["/usr/bin/open", "-a", Bundle.main.bundlePath],
+            "RunAtLoad": true,
+        ]
+        if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+            try? fm.createDirectory(atPath: home + "/Library/LaunchAgents", withIntermediateDirectories: true)
+            fm.createFile(atPath: loginAgentPath, contents: data)
+        }
+    }
+
+    // MARK: UI helpers
+
+    var textWindows: [NSWindow] = []
+
+    func showText(_ title: String, _ text: String) {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 520),
+                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = title
+        w.isReleasedWhenClosed = false
+        let scroll = NSTextView.scrollableTextView()
+        let tv = scroll.documentView as! NSTextView
+        tv.isEditable = false
+        tv.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.string = text
+        tv.textContainerInset = NSSize(width: 10, height: 10)
+        w.contentView = scroll
+        w.center()
+        textWindows.append(w)
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    func alert(_ title: String, _ text: String) {
+        let a = NSAlert(); a.messageText = title; a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    /// A banner through osascript: works for an unsigned app without asking for notification rights.
+    func notify(_ title: String, _ body: String) {
+        func q(_ s: String) -> String { s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "display notification \"\(q(body))\" with title \"cadence\" subtitle \"\(q(title))\" sound name \"Glass\""]
+        try? p.run()
+    }
+}
+
+// `CadenceBar --check`: print what the menu would show, without the menu bar.
+if CommandLine.arguments.contains("--check") {
+    let df = DateFormatter(); df.dateFormat = "EEE d MMM HH:mm zzz"
+    for s in readSchedules() { print("next  \(s.next.map { df.string(from: $0) } ?? "?")  \(s.workflow)") }
+    for r in parseRuns(cadence(["runs"]).output).prefix(5) { print("run   #\(r.id) \(r.workflow) \(r.status) \(r.started)") }
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = App()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)   // menu bar only, no Dock icon
+app.run()
