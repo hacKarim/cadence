@@ -8,13 +8,21 @@ contrib/menubar/build.sh          # builds and installs ~/Applications/CadenceBa
 open ~/Applications/CadenceBar.app
 ```
 
-- **Icon** (a metronome): outline = scheduling on, nothing waiting · filled = a workflow is running · filled with a number =
-  runs waiting for your approval · dimmed = scheduling off.
-- **Menu**: pause/start scheduling; runs waiting for you (Approve, Reject, Show details, Open ready folder); the next
-  time each scheduled workflow fires (computed from its `schedule` and `timezone`); recent runs; open the workflows
-  folder or `~/.cadence/daemon.log`; "Open at login" (writes `~/Library/LaunchAgents/com.cadence.menubar.plist`).
+- **Icon** (a metronome), by state:
+  - outline: scheduling on, nothing to do
+  - filled, the arm ticking left/right, with the workflow's name: a workflow is running
+  - orange, with a number: runs waiting for your approval
+  - red with « ! »: a run failed since you last opened the menu (opening it clears the mark)
+  - blue: a run is parked on a usage limit and will resume by itself
+  - dimmed: scheduling paused
+- **Menu**: pause/start scheduling; runs waiting for you (Approve, Reject, Show details, Show log, Open ready folder);
+  running, parked and failed runs; the next time each scheduled workflow fires (computed from its `schedule` and
+  `timezone`); recent runs; « Open cadence TUI… » (⌘T); the workflows folder and `~/.cadence/daemon.log`; « Open at
+  login » (writes `~/Library/LaunchAgents/com.cadence.menubar.plist`).
+- **Show details** and clicking a run open the TUI in Terminal on that run (`cadence tui <run-id>`).
 - **Notifications**: a banner when a run starts waiting for approval, and when an approve or reject finishes.
 - It refuses to start a second daemon if `cadence daemon` already runs elsewhere (a terminal or `cadence daemon
   install`).
-- `CadenceBar --check` prints the schedule and recent runs without opening the menu bar.
+- `CadenceBar --check` prints the schedule and recent runs without opening the menu bar;
+  `CadenceBar --render-icons DIR` writes each state's icon as a PNG.
 - `CADENCEBAR_READY` sets the folder behind "Open ready folder".

@@ -164,6 +164,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Runs blocked before the app started are already known: notify only for new ones.
         let first = parseRuns(cadence(["runs"]).output)
         notified = Set(first.filter { $0.status == "blocked" }.map(\.id))
+        if defaults.object(forKey: "lastSeenFailure") == nil {      // old failures are not news
+            defaults.set(first.filter { $0.status == "failed" }.map(\.id).max() ?? 0, forKey: "lastSeenFailure")
+        }
         if schedulingOn { startDaemon() }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
@@ -238,6 +241,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 self.runs = r
                 self.schedules = s
+                let seen = self.defaults.integer(forKey: "lastSeenFailure")
+                for run in r where run.status == "failed" && run.id > seen && !self.notified.contains(run.id) {
+                    self.notified.insert(run.id)
+                    self.notify("\(run.workflow) failed", "Run \(run.id) failed. Open the cadence menu for details.")
+                }
                 for run in r where run.status == "blocked" && !self.notified.contains(run.id) {
                     self.notified.insert(run.id)
                     self.notify("\(run.workflow) is waiting for you", "Run \(run.id) needs your approval. Open the cadence menu.")
@@ -248,27 +256,85 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var blocked: [Run] { runs.filter { $0.status == "blocked" } }
-    var running: [Run] { runs.filter { $0.status == "running" } }
+    var running: [Run] { runs.filter { $0.status == "running" || $0.status == "pending" || $0.status == "ready" } }
+    /// Parked on a usage limit: will resume by itself.
+    var limited: [Run] { runs.filter { $0.status == "waiting" } }
+    /// Failed runs the user has not seen yet (opening the menu marks them seen).
+    var unseenFailures: [Run] {
+        let seen = defaults.integer(forKey: "lastSeenFailure")
+        return runs.filter { ($0.status == "failed" || $0.status == "cancelled") && $0.id > seen }
+    }
+
+    var swing = 0                 // animation frame while something runs
+    var animTimer: Timer?
+
+    /// The metronome, tinted for the state. `mirrored` flips it left-right: the body is symmetric, so only the arm
+    /// moves, and alternating the two while a workflow runs makes the pendulum tick.
+    func icon(filled: Bool, mirrored: Bool, tint: NSColor?) -> NSImage? {
+        var cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+        if let tint { cfg = cfg.applying(NSImage.SymbolConfiguration(paletteColors: [tint])) }
+        guard let base = NSImage(systemSymbolName: filled ? "metronome.fill" : "metronome", accessibilityDescription: "cadence")?
+            .withSymbolConfiguration(cfg) else { return nil }
+        let size = base.size
+        let img = NSImage(size: size, flipped: false) { rect in
+            if mirrored {
+                let ctx = NSGraphicsContext.current!.cgContext
+                ctx.translateBy(x: rect.width, y: 0)
+                ctx.scaleBy(x: -1, y: 1)
+            }
+            base.draw(in: rect)
+            return true
+        }
+        img.isTemplate = (tint == nil)
+        return img
+    }
 
     func render() {
         guard let button = item.button else { return }
-        let symbol: String
+        let isRunning = !running.isEmpty || !busy.isEmpty
+        let tint: NSColor?
         var title = ""
+        var tip: String
         if !blocked.isEmpty {
-            symbol = "metronome.fill"; title = " \(blocked.count)"
-        } else if !running.isEmpty || !busy.isEmpty {
-            symbol = "metronome.fill"
+            tint = .systemOrange; title = " \(blocked.count)"
+            tip = "cadence: \(blocked.count) waiting for your approval"
+        } else if !unseenFailures.isEmpty {
+            tint = .systemRed; title = " !"
+            tip = "cadence: \(unseenFailures.map { "\($0.workflow) #\($0.id)" }.joined(separator: ", ")) failed"
+        } else if !limited.isEmpty {
+            tint = .systemBlue
+            tip = "cadence: parked on a usage limit, resumes by itself"
         } else {
-            symbol = "metronome"
+            tint = nil
+            tip = daemonRunning ? "cadence: scheduling on" : "cadence: scheduling off"
         }
-        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "cadence")
-            ?? NSImage(systemSymbolName: "clock", accessibilityDescription: "cadence")
-        img?.isTemplate = true
-        button.appearsDisabled = !daemonRunning && blocked.isEmpty
-        button.image = img
+        if isRunning {
+            let names = running.map(\.workflow) + busy.keys.compactMap { id in runs.first { $0.id == id }?.workflow }
+            if blocked.isEmpty && unseenFailures.isEmpty { title = " " + (names.first ?? "") }
+            tip = "cadence: running " + names.joined(separator: ", ")
+            if animTimer == nil {
+                animTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+                    guard let self else { return }
+                    self.swing += 1
+                    self.render()
+                }
+            }
+        } else {
+            animTimer?.invalidate(); animTimer = nil; swing = 0
+        }
+        button.image = icon(filled: isRunning || !blocked.isEmpty, mirrored: isRunning && swing % 2 == 1, tint: tint)
+        button.appearsDisabled = !daemonRunning && blocked.isEmpty && !isRunning
         button.title = title
         button.imagePosition = .imageLeading
-        button.toolTip = daemonRunning ? "cadence: scheduling on" : "cadence: scheduling off"
+        button.toolTip = tip
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // Opening the menu counts as seeing the failures: the red mark clears.
+        if let maxFailed = unseenFailures.map(\.id).max() {
+            defaults.set(maxFailed, forKey: "lastSeenFailure")
+            DispatchQueue.main.async { self.render() }
+        }
     }
 
     // MARK: menu
@@ -295,12 +361,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sub.addItem(action("Reject", #selector(reject(_:)), run.id))
             }
             sub.addItem(.separator())
-            sub.addItem(action("Show details", #selector(details(_:)), run.id))
+            sub.addItem(action("Show details (TUI)", #selector(details(_:)), run.id))
+            sub.addItem(action("Show log", #selector(showLog(_:)), run.id))
             sub.addItem(action("Open ready folder", #selector(openReady), run.id))
             m.submenu = sub
             menu.addItem(m)
         }
-        for run in running { menu.addItem(disabled("Running: \(run.workflow) #\(run.id)")) }
+        for run in running {
+            let mi = NSMenuItem(title: "Running: \(run.workflow) #\(run.id)  ·  since \(run.started)", action: #selector(details(_:)), keyEquivalent: "")
+            mi.target = self; mi.tag = run.id
+            menu.addItem(mi)
+        }
+        for run in limited { menu.addItem(disabled("Parked on a usage limit: \(run.workflow) #\(run.id)")) }
+        for run in unseenFailures {
+            let mi = NSMenuItem(title: "Failed: \(run.workflow) #\(run.id)  ·  \(run.started)", action: #selector(details(_:)), keyEquivalent: "")
+            mi.target = self; mi.tag = run.id
+            menu.addItem(mi)
+        }
         menu.addItem(.separator())
 
         header(menu, "Next")
@@ -323,6 +400,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
 
+        let tui = action("Open cadence TUI…", #selector(openTUI(_:)), 0)
+        tui.keyEquivalent = "t"
+        menu.addItem(tui)
         menu.addItem(action("Open ready folder", #selector(openReady), 0))
         menu.addItem(action("Open workflows folder", #selector(openWorkflows), 0))
         menu.addItem(action("Open daemon log", #selector(openLog), 0))
@@ -388,12 +468,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func details(_ sender: NSMenuItem) {
+    @objc func details(_ sender: NSMenuItem) { launchTUI(run: sender.tag) }
+
+    @objc func showLog(_ sender: NSMenuItem) {
         let id = sender.tag
         queue.async {
             let r = cadence(["logs", String(id)])
             DispatchQueue.main.async { self.showText("cadence run #\(id)", r.output) }
         }
+    }
+
+    /// The full-screen TUI in a new Terminal window; from a run's menu it opens on that run (`cadence tui <id>`).
+    @objc func openTUI(_ sender: NSMenuItem) { launchTUI(run: sender.tag) }
+
+    func launchTUI(run id: Int) {
+        let args = id > 0 ? " tui \(id)" : ""
+        let cmd = "export PATH=\\\"\(toolPath):$PATH\\\"; clear; exec \(cadenceBinary())\(args)"
+        let script = "tell application \"Terminal\"\n activate\n do script \"\(cmd)\"\nend tell"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        try? p.run()
     }
 
     @objc func openReady() { open(readyDir) }
@@ -467,6 +562,27 @@ if CommandLine.arguments.contains("--check") {
     let df = DateFormatter(); df.dateFormat = "EEE d MMM HH:mm zzz"
     for s in readSchedules() { print("next  \(s.next.map { df.string(from: $0) } ?? "?")  \(s.workflow)") }
     for r in parseRuns(cadence(["runs"]).output).prefix(5) { print("run   #\(r.id) \(r.workflow) \(r.status) \(r.started)") }
+    exit(0)
+}
+
+// `CadenceBar --render-icons DIR`: write every state's icon as a PNG, to look at them without the menu bar.
+if let i = CommandLine.arguments.firstIndex(of: "--render-icons"), i + 1 < CommandLine.arguments.count {
+    let dir = CommandLine.arguments[i + 1]
+    let a = App()
+    let states: [(String, Bool, Bool, NSColor?)] = [
+        ("idle", false, false, nil), ("running-tick", true, false, nil), ("running-tock", true, true, nil),
+        ("waiting", true, false, .systemOrange), ("failed", false, false, .systemRed), ("limit", false, false, .systemBlue)]
+    for (name, filled, mirrored, tint) in states {
+        guard let img = a.icon(filled: filled, mirrored: mirrored, tint: tint) else { continue }
+        let big = NSImage(size: NSSize(width: 80, height: 80), flipped: false) { r in
+            (tint == nil ? NSColor.white : NSColor.windowBackgroundColor).setFill(); r.fill()
+            img.draw(in: r.insetBy(dx: 16, dy: 16)); return true
+        }
+        if let tiff = big.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: dir + "/" + name + ".png"))
+        }
+    }
     exit(0)
 }
 

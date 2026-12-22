@@ -25,6 +25,7 @@ usage:
   cadence reject <run-id>      end it instead
   cadence logs <run-id> [step]
   cadence            launch the interactive interface
+  cadence tui [run-id]         the same, opened on one run
   cadence daemon [--dir DIR] [--interval 10s]
   cadence daemon install [--dir DIR] [--interval 10s] [--dry-run]
   cadence daemon uninstall
@@ -36,9 +37,11 @@ usage:
 // run is the whole CLI, with its streams injected so it is testable.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return cmdTUI(stderr)
+		return cmdTUI(nil, stderr)
 	}
 	switch args[0] {
+	case "tui":
+		return cmdTUI(args[1:], stderr)
 	case "run":
 		return cmdRun(args[1:], stdout, stderr)
 	case "validate":

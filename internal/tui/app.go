@@ -114,6 +114,15 @@ func (m Model) WithControl(c Control) Model {
 	return m
 }
 
+// WithRun returns the model opened on one run instead of following the
+// newest. Zero keeps the default.
+func (m Model) WithRun(id int64) Model {
+	if id > 0 {
+		m.selID, m.follow = id, false
+	}
+	return m
+}
+
 // schedulerMsg is the outcome of starting or stopping the scheduler.
 type schedulerMsg struct{ notice string }
 
@@ -822,8 +831,8 @@ func (m Model) answer(yes bool) (tea.Model, tea.Cmd) {
 }
 
 // Run starts the interactive interface.
-func Run(st *store.Store, backend sandbox.Backend, enforced bool, dir string, ctl Control) error {
-	p := tea.NewProgram(New(st, backend, enforced, dir).WithControl(ctl), tea.WithAltScreen(), tea.WithMouseCellMotion())
+func Run(st *store.Store, backend sandbox.Backend, enforced bool, dir string, ctl Control, focus int64) error {
+	p := tea.NewProgram(New(st, backend, enforced, dir).WithControl(ctl).WithRun(focus), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	_, err := p.Run()
 	return err
 }

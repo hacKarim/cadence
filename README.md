@@ -234,6 +234,7 @@ Not yet. It manages the agents it launches.
 
 ```
 cadence                            the interface
+cadence tui [run-id]               the interface, opened on one run
 cadence run <workflow.yaml>        run now
 cadence run <wf> --resume <id>     continue a failed or interrupted run
 cadence validate <workflow.yaml>   parse and check without running
@@ -244,6 +245,8 @@ cadence daemon [--dir DIR]         the scheduler, in this terminal
 cadence daemon install|uninstall   the scheduler as a service
 cadence doctor                     sandbox and agent CLI status
 ```
+
+On macOS, `contrib/menubar` builds CadenceBar, which runs the scheduler from the menu bar.
 
 Everything is kept under `~/.cadence`, or `$CADENCE_DATA`.
 

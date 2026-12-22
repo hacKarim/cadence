@@ -273,6 +273,7 @@ cadence run <wf> --force           ignore cached results
 cadence validate <workflow.yaml>   parse and check without running
 cadence runs [workflow]            recent runs
 cadence logs <run-id> [step]       what a run produced
+cadence tui [run-id]               the interface, opened on one run
 cadence approve <run-id>           continue a run that stopped for approval
 cadence reject <run-id>            end it instead
 cadence daemon [--dir DIR]         the scheduler, in this terminal
