@@ -251,3 +251,15 @@ func TestBubblewrapCanResolveNames(t *testing.T) {
 		t.Errorf("no DNS configuration is reachable inside the sandbox: %v", joined)
 	}
 }
+
+func TestSeatbeltProfileReadOnlyPathIsNotWritable(t *testing.T) {
+	j := newJail(t)
+	granted := policyPathInTmp(t)
+	p := seatbeltProfileWithPolicy(j, Policy{ReadOnly: []string{granted}})
+	if !strings.Contains(p, `(allow file-read* (subpath "`+resolve(granted)+`"))`) {
+		t.Errorf("profile does not let the read-only path be read:\n%s", p)
+	}
+	if strings.Contains(p, `(allow file-write* (subpath "`+resolve(granted)+`"))`) {
+		t.Errorf("profile lets the read-only path be written:\n%s", p)
+	}
+}

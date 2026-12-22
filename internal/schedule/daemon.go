@@ -26,6 +26,8 @@ type Executor interface {
 // lives in the database, so the policy holds across processes: a manual
 // cadence run and the daemon cannot start the same workflow twice.
 type Launcher struct {
+	// Origin is recorded on the runs the launcher itself writes.
+	Origin       string
 	Store        *store.Store
 	Exec         Executor
 	PollInterval time.Duration
@@ -80,7 +82,7 @@ func (l *Launcher) Launch(ctx context.Context, wf *spec.Workflow, hash string) (
 func (l *Launcher) recordSkip(wf *spec.Workflow) error {
 	now := time.Now()
 	r := &store.Run{
-		Workflow: wf.Name, State: store.StateSkipped, Trigger: "schedule",
+		Workflow: wf.Name, State: store.StateSkipped, Trigger: "schedule", Origin: l.Origin, PID: os.Getpid(),
 		StartedAt: now, EndedAt: &now,
 		Error: "skipped: a previous run of this workflow was still going (concurrency: skip)",
 	}
@@ -95,6 +97,16 @@ type Daemon struct {
 	Launcher *Launcher
 	Now      func() time.Time
 	Log      io.Writer
+	// Resume continues a run that stopped while it waited for a usage limit.
+	// It starts the continuation and returns; nil turns the feature off.
+	Resume func(run store.Run) error
+	// Resuming reports whether a continuation this scheduler started for a
+	// run is still running. It may wait a long time for the workflow's lock
+	// before it appears as a run, and must not be started twice meanwhile.
+	Resuming func(runID int64) bool
+
+	resumed   map[int64]time.Time
+	lastSweep time.Time
 
 	mu        sync.Mutex
 	baselines map[string]time.Time
@@ -170,13 +182,28 @@ func (d *Daemon) logf(format string, args ...any) {
 // A file that does not parse is reported but never stops the others: one bad
 // edit should not silence every other schedule.
 func (d *Daemon) Tick(ctx context.Context) error {
+	// Runs whose process died are closed here too, not only when someone
+	// looks at the list: a run that died waiting for a usage limit has to be
+	// known as stopped before it can be continued.
+	now := d.now()
+	d.mu.Lock()
+	sweep := now.Sub(d.lastSweep) >= 30*time.Second
+	if sweep {
+		d.lastSweep = now
+	}
+	d.mu.Unlock()
+	if sweep {
+		_, _ = d.Store.SweepInterrupted()
+	}
+	d.resumeParked(now)
+
 	paths, err := workflowFiles(d.Dir)
 	if err != nil {
 		return err
 	}
 	var problems []string
 	for _, p := range paths {
-		if err := d.tickOne(ctx, p); err != nil {
+		if err := d.tickOne(ctx, p, now); err != nil {
 			problems = append(problems, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			d.logf("cadence: %s: %v", filepath.Base(p), err)
 		}
@@ -187,7 +214,7 @@ func (d *Daemon) Tick(ctx context.Context) error {
 	return nil
 }
 
-func (d *Daemon) tickOne(ctx context.Context, path string) error {
+func (d *Daemon) tickOne(ctx context.Context, path string, now time.Time) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -202,6 +229,7 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 	if wf.Schedule == "" {
 		return nil
 	}
+	wf.SourcePath = path
 
 	loc := time.Local
 	if wf.Timezone != "" {
@@ -210,7 +238,6 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 		}
 	}
 
-	now := d.now()
 	last := d.baseline(wf.Name, d.lastRunAt(wf.Name, now))
 	fire, next, err := Due(wf.Schedule, loc, last, now, wf.Catchup)
 	if err != nil {
@@ -218,6 +245,20 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 	}
 	d.Seed(wf.Name, next)
 	if !fire {
+		return nil
+	}
+
+	// A run of this workflow is waiting for a person. Starting another would
+	// only pile up more of the same question, so the schedule waits too.
+	// One that has waited past its approval_timeout is ended first.
+	if expired, err := d.Store.ExpireBlocked(now); err == nil {
+		for _, r := range expired {
+			d.logf("cadence: run %d of %s waited for approval past its limit; ended as expired", r.ID, r.Workflow)
+		}
+	}
+	if blocked, err := d.Store.BlockedRun(wf.Name); err == nil && blocked != nil {
+		d.logf("cadence: %s is due, but run %d waits for your approval; not starting another (cadence approve %d, or cadence reject %d)",
+			wf.Name, blocked.ID, blocked.ID, blocked.ID)
 		return nil
 	}
 
@@ -237,6 +278,77 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 		}
 	}()
 	return nil
+}
+
+// parkedMaxAge is how long after its limit reset a stopped run is still
+// continued on its own. Older than that, it is more likely forgotten than
+// awaited, and resuming it is left to a person.
+const parkedMaxAge = 7 * 24 * time.Hour
+
+// resumeParked continues the runs that stopped while they waited for a usage
+// limit: the process running them died, or the scheduler was stopped. Each is
+// continued once its limit has reset, by a run that carries on the same agent
+// sessions. Without this a wait only lasted as long as one process did.
+func (d *Daemon) resumeParked(now time.Time) {
+	if d.Resume == nil {
+		return
+	}
+	parked, err := d.Store.ParkedRuns()
+	if err != nil {
+		return
+	}
+	d.mu.Lock()
+	if d.resumed == nil {
+		d.resumed = map[int64]time.Time{}
+	}
+	d.mu.Unlock()
+	for _, p := range parked {
+		if now.Before(p.Until) || now.Sub(p.Until) > parkedMaxAge {
+			continue
+		}
+		if d.Resuming != nil && d.Resuming(p.ID) {
+			_ = d.Store.TouchResumeClaim(p.ID, now)
+			continue
+		}
+		d.mu.Lock()
+		last, tried := d.resumed[p.ID]
+		d.mu.Unlock()
+		// One attempt is given time to appear as a run before another is made.
+		if tried && (last.IsZero() || now.Sub(last) < 10*time.Minute) {
+			continue
+		}
+		mark := func(t time.Time) {
+			d.mu.Lock()
+			d.resumed[p.ID] = t
+			d.mu.Unlock()
+		}
+		b, err := os.ReadFile(p.WorkflowPath)
+		if err != nil {
+			d.logf("cadence: run %d of %s stopped while waiting for a usage limit, but its workflow file %q cannot be read; resume it by hand", p.ID, p.Workflow, p.WorkflowPath)
+			mark(time.Time{}) // not again while this scheduler lives
+			continue
+		}
+		sum := sha256.Sum256(b)
+		if hex.EncodeToString(sum[:]) != p.WorkflowHash {
+			d.logf("cadence: run %d of %s stopped while waiting for a usage limit, but its workflow changed since; not continuing it (cadence run --resume %d --force %s starts it over)",
+				p.ID, p.Workflow, p.ID, p.WorkflowPath)
+			mark(time.Time{})
+			continue
+		}
+		// Taken in the database, not in this process: another scheduler may
+		// be looking at the same run in the same second.
+		if ok, err := d.Store.ClaimResume(p.ID, now, 10*time.Minute); err != nil || !ok {
+			mark(now)
+			continue
+		}
+		if err := d.Resume(p.Run); err != nil {
+			d.logf("cadence: could not continue run %d of %s: %v", p.ID, p.Workflow, err)
+			mark(now)
+			continue
+		}
+		d.logf("cadence: the usage limit run %d of %s was waiting for has reset; continuing it", p.ID, p.Workflow)
+		mark(now)
+	}
 }
 
 // lastRunAt returns when this workflow last started, so a restarted daemon

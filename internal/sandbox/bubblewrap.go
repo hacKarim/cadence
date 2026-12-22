@@ -45,6 +45,11 @@ func bwrapArgsWithPolicy(j *jailRef, argv []string, pol Policy) []string {
 		args = append(args, "--ro-bind-try", p, p)
 	}
 	args = append(args, "--bind", j.Work, j.Work, "--bind", j.Out, j.Out)
+	for _, p := range pol.ReadOnly {
+		if _, err := os.Stat(p); err == nil && filepath.Clean(p) != "/tmp" {
+			args = append(args, "--ro-bind", p, p)
+		}
+	}
 	for _, p := range pol.ReadWrite {
 		// Binding /tmp itself would mount straight over the private tmpfs
 		// above and hand every step the shared host directory. A specific

@@ -27,6 +27,8 @@ const (
 // reach declared and visible rather than accidental.
 type Policy struct {
 	ReadWrite []string
+	// ReadOnly paths can be read and executed from, never written to.
+	ReadOnly []string
 }
 
 // Sandbox builds the command that runs one step item inside its jail.
