@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -44,8 +45,9 @@ func startScheduler(dir string) (string, error) {
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
-	// The child outlives the interface; it is not waited for.
-	_ = cmd.Process.Release()
+	// The child outlives the interface. It is still waited for, so that if
+	// it dies first it does not linger as a zombie that looks alive.
+	go func() { _ = cmd.Wait() }()
 	return "in the background, logging to " + logPath, nil
 }
 
@@ -53,7 +55,19 @@ func startScheduler(dir string) (string, error) {
 // scheduler. The command is quoted twice: once for the shell, once for
 // AppleScript.
 func terminalScript(exe, dir string) string {
-	sh := shellQuote(exe) + " daemon --dir " + shellQuote(dir)
+	// A new Terminal window starts from the login shell's environment, not
+	// this process's, so cadence's own settings are carried over.
+	sh := ""
+	env := serviceEnv()
+	for _, k := range sortedKeys(env) {
+		if k != "PATH" {
+			sh += k + "=" + shellQuote(env[k]) + " "
+		}
+	}
+	if sh != "" {
+		sh = "env " + sh
+	}
+	sh += shellQuote(exe) + " daemon --dir " + shellQuote(dir)
 	as := strings.ReplaceAll(strings.ReplaceAll(sh, `\`, `\\`), `"`, `\"`)
 	return `tell application "Terminal" to do script "` + as + `"`
 }
@@ -70,6 +84,15 @@ func stopScheduler(pid int) error {
 		return err
 	}
 	return p.Signal(syscall.SIGTERM)
+}
+
+// resuming holds the runs whose continuation, started by this scheduler, is
+// still running.
+var resuming sync.Map
+
+func stillResuming(runID int64) bool {
+	_, ok := resuming.Load(runID)
+	return ok
 }
 
 // resumeDetached continues a run that stopped while it waited for a usage
@@ -93,7 +116,14 @@ func resumeDetached(run store.Run) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	// Waited for, so a continuation that dies is reaped and is seen to be
+	// gone, and so the scheduler knows while one is still at work.
+	resuming.Store(run.ID, true)
+	go func() {
+		_ = cmd.Wait()
+		resuming.Delete(run.ID)
+	}()
+	return nil
 }
 
 // approveDetached continues a blocked run for the interface: `cadence
@@ -116,6 +146,6 @@ func approveDetached(runID int64) (string, error) {
 	if err := cmd.Start(); err != nil {
 		return "", err
 	}
-	_ = cmd.Process.Release()
+	go func() { _ = cmd.Wait() }()
 	return logPath, nil
 }

@@ -743,6 +743,20 @@ func (s *Store) ClaimResume(runID int64, now time.Time, stale time.Duration) (bo
 	return n == 1, err
 }
 
+// TouchResumeClaim keeps a claim fresh while its continuation is still at
+// work, so nobody else takes it for abandoned.
+func (s *Store) TouchResumeClaim(runID int64, now time.Time) error {
+	_, err := s.db.Exec(`UPDATE runs SET resume_claimed_at=? WHERE id=?`, now.UTC(), runID)
+	return err
+}
+
+// Continued reports whether another run has carried this one on.
+func (s *Store) Continued(runID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM runs WHERE resumed_from=?`, runID).Scan(&n)
+	return n > 0, err
+}
+
 // ClearParked records that an item's wait is over.
 func (s *Store) ClearParked(itemID int64) error {
 	_, err := s.db.Exec(`UPDATE step_items SET parked_until=NULL WHERE id=?`, itemID)

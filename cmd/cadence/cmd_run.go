@@ -82,6 +82,13 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	reportInterrupted(st, stderr)
+	if *resume != 0 && os.Getenv(resumedByScheduler) == "1" {
+		// The scheduler may have set out to continue this run more than once.
+		if done, err := st.Continued(*resume); err == nil && done {
+			fmt.Fprintf(stderr, "run %d has already been continued; nothing to do\n", *resume)
+			return 0
+		}
+	}
 	if *resume != 0 {
 		// Resuming a run that waits for a yes would stop at the same gate and
 		// leave two runs waiting, the older of which nothing ever closes.

@@ -100,6 +100,10 @@ type Daemon struct {
 	// Resume continues a run that stopped while it waited for a usage limit.
 	// It starts the continuation and returns; nil turns the feature off.
 	Resume func(run store.Run) error
+	// Resuming reports whether a continuation this scheduler started for a
+	// run is still running. It may wait a long time for the workflow's lock
+	// before it appears as a run, and must not be started twice meanwhile.
+	Resuming func(runID int64) bool
 
 	resumed   map[int64]time.Time
 	lastSweep time.Time
@@ -300,6 +304,10 @@ func (d *Daemon) resumeParked(now time.Time) {
 	d.mu.Unlock()
 	for _, p := range parked {
 		if now.Before(p.Until) || now.Sub(p.Until) > parkedMaxAge {
+			continue
+		}
+		if d.Resuming != nil && d.Resuming(p.ID) {
+			_ = d.Store.TouchResumeClaim(p.ID, now)
 			continue
 		}
 		d.mu.Lock()

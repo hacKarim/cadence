@@ -46,7 +46,7 @@ func TestSystemdUnitQuotesItsWords(t *testing.T) {
 	for _, want := range []string{
 		`ExecStart="/opt/bin/cadence" "daemon" "--dir" "/Users/a b/work & flows" "--interval" "30s"`,
 		`Environment="PATH=/usr/bin:/opt/<odd>"`,
-		"Restart=always", "WantedBy=default.target",
+		"KillMode=process", "Restart=always", "WantedBy=default.target",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("unit lacks %q\n%s", want, body)

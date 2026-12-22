@@ -488,3 +488,37 @@ func TestParkedRunsIncludeAStoppedContinuation(t *testing.T) {
 		t.Errorf("parked runs = %+v; want only the scheduler's own continuation", got)
 	}
 }
+
+// A continuation still waiting to start (queued behind the workflow's lock)
+// is not started a second time, however long it waits.
+func TestDaemonDoesNotStartASecondContinuationWhileOneIsRunning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	parkedRun(t, st, path, reset)
+	now := reset.Add(time.Minute)
+	alive := false
+	var resumed []int64
+	d := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:      func() time.Time { return now },
+		Resume:   func(r store.Run) error { resumed = append(resumed, r.ID); alive = true; return nil },
+		Resuming: func(int64) bool { return alive }}
+	d.Tick(context.Background())
+	for i := 0; i < 5; i++ {
+		now = now.Add(11 * time.Minute)
+		d.Tick(context.Background())
+	}
+	if len(resumed) != 1 {
+		t.Fatalf("started %d continuations while the first was still running", len(resumed))
+	}
+	// Another scheduler does not take the claim for abandoned either.
+	other := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:    func() time.Time { return now },
+		Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+	other.Tick(context.Background())
+	if len(resumed) != 1 {
+		t.Errorf("a second scheduler started another continuation: %v", resumed)
+	}
+}

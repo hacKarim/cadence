@@ -100,6 +100,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		Launcher: &schedule.Launcher{Store: st, Origin: origin, Exec: engineExecutor{store: st, out: stdout, origin: origin}},
 		Log:      stdout,
 		Resume:   resumeDetached,
+		Resuming: stillResuming,
 	}
 
 	reportInterrupted(st, stdout)

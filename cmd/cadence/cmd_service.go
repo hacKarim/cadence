@@ -114,7 +114,9 @@ func systemdUnit(s serviceSpec) string {
 	for _, k := range sortedKeys(s.Env) {
 		fmt.Fprintf(&b, "Environment=%s\n", systemdQuote(k+"="+s.Env[k]))
 	}
-	fmt.Fprintf(&b, "Restart=always\nRestartSec=5\nStandardOutput=append:%[1]s\nStandardError=append:%[1]s\n", s.LogPath)
+	// KillMode=process: stopping or restarting the scheduler must not kill
+	// the runs it started to continue; they are meant to outlive it.
+	fmt.Fprintf(&b, "KillMode=process\nRestart=always\nRestartSec=5\nStandardOutput=append:%[1]s\nStandardError=append:%[1]s\n", s.LogPath)
 	b.WriteString("\n[Install]\nWantedBy=default.target\n")
 	return b.String()
 }
@@ -158,7 +160,10 @@ func startCommands(goos, path string) []serviceCommand {
 	}
 	return []serviceCommand{
 		{argv: []string{"systemctl", "--user", "daemon-reload"}},
-		{argv: []string{"systemctl", "--user", "enable", "--now", "cadence.service"}},
+		{argv: []string{"systemctl", "--user", "enable", "cadence.service"}},
+		// restart, not start: an install over a running service must put the
+		// new settings into effect.
+		{argv: []string{"systemctl", "--user", "restart", "cadence.service"}},
 	}
 }
 
