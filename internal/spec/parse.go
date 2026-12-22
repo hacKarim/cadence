@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -53,6 +54,12 @@ func (w *Workflow) expandEnvRefs() {
 func (w *Workflow) applyDefaults() {
 	if w.Concurrency == "" {
 		w.Concurrency = ConcurrencySkip
+	}
+	if w.UsageLimit.Action == "" {
+		w.UsageLimit.Action = LimitWait
+	}
+	if w.UsageLimit.MaxWait == 0 {
+		w.UsageLimit.MaxWait = DefaultLimitMaxWait
 	}
 	for i := range w.Steps {
 		s := &w.Steps[i]
@@ -235,6 +242,32 @@ func (b *Backoff) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// UnmarshalYAML decodes a usage_limit block.
+func (u *UsageLimitSpec) UnmarshalYAML(n *yaml.Node) error {
+	var raw struct {
+		Action  string `yaml:"action"`
+		MaxWait string `yaml:"max_wait"`
+	}
+	if err := n.Decode(&raw); err != nil {
+		return err
+	}
+	switch LimitAction(raw.Action) {
+	case "", LimitWait, LimitFail:
+		u.Action = LimitAction(raw.Action)
+	default:
+		return enumError("usage_limit.action", raw.Action, "wait", "fail")
+	}
+	d, err := parseDur("usage_limit.max_wait", raw.MaxWait)
+	if err != nil {
+		return err
+	}
+	if d < 0 {
+		return fmt.Errorf("usage_limit.max_wait: %q must not be negative", raw.MaxWait)
+	}
+	u.MaxWait = d
+	return nil
+}
+
 // UnmarshalYAML decodes workflow defaults, converting its duration strings.
 func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 	var raw struct {
@@ -278,10 +311,26 @@ func (s *Step) UnmarshalYAML(n *yaml.Node) error {
 		Retries       int                   `yaml:"retries"`
 		Backoff       *Backoff              `yaml:"backoff"`
 		OnItemFailure ItemFailureMode       `yaml:"on_item_failure"`
+		Approval      any                   `yaml:"approval"`
+		Resources     []string              `yaml:"resources"`
+		Sandbox       *bool                 `yaml:"sandbox"`
+		Cwd           string                `yaml:"cwd"`
 	}
 	if err := n.Decode(&raw); err != nil {
 		return err
 	}
+	// approval is either a yes, or the question to ask.
+	switch v := raw.Approval.(type) {
+	case nil:
+	case bool:
+		s.NeedsApproval = v
+	case string:
+		s.NeedsApproval, s.Approval = strings.TrimSpace(v) != "", strings.TrimSpace(v)
+	default:
+		return fmt.Errorf("step %q: approval: must be true or the question to ask, not %v", raw.ID, v)
+	}
+	s.Resources = raw.Resources
+	s.NoSandbox, s.Cwd = raw.Sandbox != nil && !*raw.Sandbox, strings.TrimSpace(raw.Cwd)
 	t, err := parseDur(fmt.Sprintf("step %q: timeout", raw.ID), raw.Timeout)
 	if err != nil {
 		return err
@@ -321,6 +370,7 @@ func (w *Workflow) UnmarshalYAML(n *yaml.Node) error {
 		Catchup        bool            `yaml:"catchup"`
 		RequireSandbox bool            `yaml:"require_sandbox"`
 		Defaults       Defaults        `yaml:"defaults"`
+		UsageLimit     UsageLimitSpec  `yaml:"usage_limit"`
 		Notify         *NotifySpec     `yaml:"notify"`
 		Steps          []Step          `yaml:"steps"`
 	}
@@ -330,6 +380,7 @@ func (w *Workflow) UnmarshalYAML(n *yaml.Node) error {
 	w.Name, w.Description, w.Schedule, w.Timezone = raw.Name, raw.Description, raw.Schedule, raw.Timezone
 	w.Concurrency, w.Catchup, w.RequireSandbox = raw.Concurrency, raw.Catchup, raw.RequireSandbox
 	w.Defaults, w.Notify, w.Steps = raw.Defaults, raw.Notify, raw.Steps
+	w.UsageLimit = raw.UsageLimit
 	return nil
 }
 

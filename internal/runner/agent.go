@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hacKarim/cadence/internal/spec"
 
@@ -99,21 +101,44 @@ func NewAgent(sb sandbox.Sandbox, bin string) Runner {
 	return agentRunner{sb: sb, bin: bin}
 }
 
-// envelope is the shape of claude --output-format json.
+// envelope is the shape of the result message the claude CLI ends with.
 type envelope struct {
 	Result   string  `json:"result"`
 	IsError  bool    `json:"is_error"`
 	CostUSD  float64 `json:"total_cost_usd"`
 	Subtype  string  `json:"subtype"`
 	Duration int     `json:"duration_ms"`
+	Session  string  `json:"session_id"`
+	Turns    int     `json:"num_turns"`
 	Usage    struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
+		InputTokens      int `json:"input_tokens"`
+		OutputTokens     int `json:"output_tokens"`
+		CacheReadTokens  int `json:"cache_read_input_tokens"`
+		CacheWriteTokens int `json:"cache_creation_input_tokens"`
 	} `json:"usage"`
+	// ModelUsage is keyed by the model that served the call.
+	ModelUsage map[string]json.RawMessage `json:"modelUsage"`
+}
+
+// models lists the models the call used, in a stable order.
+func (e envelope) models() string {
+	names := make([]string, 0, len(e.ModelUsage))
+	for n := range e.ModelUsage {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
 }
 
 func (a agentRunner) argv(r Request) []string {
-	args := []string{a.bin, "--print", "--output-format", "json"}
+	// The message list is where the CLI reports a usage limit and when it
+	// resets. It is asked for as a stream, one message a line as each one
+	// happens, so the log of a step that is still running already shows what
+	// the agent and its sub-agents are doing.
+	args := []string{a.bin, "--print", "--output-format", "stream-json", "--verbose"}
+	if r.ResumeSession != "" {
+		args = append(args, "--resume", r.ResumeSession)
+	}
 	ag := r.Step.Agent
 	if ag != nil {
 		if ag.Model != "" {
@@ -136,13 +161,20 @@ func (a agentRunner) Run(ctx context.Context, r Request) (*Result, error) {
 	ctx, cancel := withTimeout(ctx, r.Timeout)
 	defer cancel()
 
-	cmd, err := a.sb.Wrap(ctx, r.Jail, a.argv(r), policyForBinary(r.Step, a.bin))
+	cmd, err := backendFor(a.sb, r.Step).Wrap(ctx, r.Jail, a.argv(r), policyForBinary(r.Step, a.bin))
 	if err != nil {
 		return nil, err
 	}
 	cmd.Env = r.Env
+	if err := useCwd(cmd, r.Step); err != nil {
+		return nil, err
+	}
 
-	res, err := capture(ctx, cmd, r.Jail, r.Timeout, r.Prompt)
+	prompt := r.Prompt
+	if r.ResumeSession != "" {
+		prompt = resumePreamble + r.Prompt
+	}
+	res, err := capture(ctx, cmd, r.Jail, r.Timeout, prompt)
 	if err != nil {
 		return nil, err
 	}
@@ -150,14 +182,22 @@ func (a agentRunner) Run(ctx context.Context, r Request) (*Result, error) {
 		return res, nil
 	}
 
-	var env envelope
-	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Stdout)), &env); err != nil {
-		return nil, fmt.Errorf("claude did not return a JSON envelope (exit %d): %.200q", res.ExitCode, res.Stdout)
+	// The log file is parsed rather than the in-memory copy: the message list
+	// of a long run outgrows the capture cap, and a truncated list is not JSON.
+	out, err := readAgentOutput(filepath.Join(r.Jail.Meta, "stdout.log"))
+	if err != nil {
+		return nil, fmt.Errorf("claude did not return a JSON envelope (exit %d, %v): %.200q", res.ExitCode, err, res.Stdout)
 	}
+	env := out.env
 	res.Stdout = env.Result
 	res.InputTokens = env.Usage.InputTokens
 	res.OutputTokens = env.Usage.OutputTokens
+	res.CacheReadTokens = env.Usage.CacheReadTokens
+	res.CacheWriteTokens = env.Usage.CacheWriteTokens
+	res.Turns = env.Turns
+	res.Model = env.models()
 	res.CostUSD = env.CostUSD
+	res.SessionID = env.Session
 	if env.IsError {
 		if res.ExitCode == 0 {
 			res.ExitCode = 1
@@ -167,6 +207,22 @@ func (a agentRunner) Run(ctx context.Context, r Request) (*Result, error) {
 		if strings.TrimSpace(res.Stderr) == "" {
 			res.Stderr = env.Result
 		}
+		res.Limit = detectLimit(out, time.Now())
 	}
 	return res, nil
+}
+
+// resumePreamble opens the prompt of an attempt that continues a session cut
+// short by a usage limit. The task is repeated after it so the instruction
+// stands on its own even if the session kept little.
+const resumePreamble = "The previous attempt at this task was interrupted before it finished. " +
+	"Continue from where it stopped and complete the task. The task was:\n\n"
+
+func readAgentOutput(path string) (*agentOutput, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return parseAgentOutput(f)
 }

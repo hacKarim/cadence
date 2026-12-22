@@ -64,6 +64,48 @@ var migrations = []string{
 		artifact_dir TEXT      NOT NULL DEFAULT '',
 		created_at   TIMESTAMP NOT NULL
 	);`,
+
+	// The lock records who holds it, so a lock left behind by a process that
+	// was killed or lost to a reboot can be told apart from a live one.
+	`ALTER TABLE workflow_locks ADD COLUMN pid INTEGER NOT NULL DEFAULT 0;`,
+
+	// What ran an item and what it used, so runs can be grouped by harness
+	// and their real token use read without opening each log.
+	`ALTER TABLE step_items ADD COLUMN harness TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE step_items ADD COLUMN model TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE step_items ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE step_items ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+	 ALTER TABLE step_items ADD COLUMN turns INTEGER NOT NULL DEFAULT 0;`,
+
+	// Where a run was started from and by which process, and which
+	// schedulers are up, so a reader can tell a run in a terminal from one
+	// in the background, and a schedule nobody is serving from a quiet one.
+	`ALTER TABLE runs ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE runs ADD COLUMN pid INTEGER NOT NULL DEFAULT 0;
+	 CREATE TABLE daemons (
+		pid        INTEGER   PRIMARY KEY,
+		origin     TEXT      NOT NULL,
+		dir        TEXT      NOT NULL DEFAULT '',
+		started_at TIMESTAMP NOT NULL
+	 );`,
+
+	// The file a run's workflow came from, so a run stopped for approval can
+	// be continued without being told again; the approvals themselves; and
+	// the named resources only one step at a time may hold.
+	`ALTER TABLE runs ADD COLUMN workflow_path TEXT NOT NULL DEFAULT '';
+	 CREATE TABLE approvals (
+		run_id     INTEGER   NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+		step_id    TEXT      NOT NULL,
+		decided_at TIMESTAMP NOT NULL,
+		PRIMARY KEY (run_id, step_id)
+	 );
+	 CREATE TABLE resource_locks (
+		name        TEXT      PRIMARY KEY,
+		run_id      INTEGER   NOT NULL,
+		step_id     TEXT      NOT NULL,
+		pid         INTEGER   NOT NULL,
+		acquired_at TIMESTAMP NOT NULL
+	 );`,
 }
 
 func migrationCount() int { return len(migrations) }

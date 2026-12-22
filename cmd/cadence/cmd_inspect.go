@@ -24,6 +24,7 @@ func cmdRuns(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		workflow = args[0]
 	}
+	reportInterrupted(st, stderr)
 	runs, err := st.ListRuns(workflow, 30)
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
@@ -128,4 +129,18 @@ func indent(s, pad string) string {
 		lines[i] = pad + l
 	}
 	return strings.Join(lines, "\n")
+}
+
+// reportInterrupted closes the runs whose process died without finishing
+// them, and says so. Every command that shows or starts runs calls it, so a
+// dead run is never left reading as in progress.
+func reportInterrupted(st *store.Store, out io.Writer) {
+	swept, err := st.SweepInterrupted()
+	if err != nil {
+		fmt.Fprintf(out, "cadence: checking for interrupted runs: %v\n", err)
+	}
+	for _, r := range swept {
+		fmt.Fprintf(out, "cadence: run %d of %s was interrupted (its process, pid %d, is gone); marked failed. Resume it with: cadence run <workflow.yaml> --resume %d\n",
+			r.ID, r.Workflow, r.PID, r.ID)
+	}
 }

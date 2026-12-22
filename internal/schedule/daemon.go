@@ -26,6 +26,8 @@ type Executor interface {
 // lives in the database, so the policy holds across processes: a manual
 // cadence run and the daemon cannot start the same workflow twice.
 type Launcher struct {
+	// Origin is recorded on the runs the launcher itself writes.
+	Origin       string
 	Store        *store.Store
 	Exec         Executor
 	PollInterval time.Duration
@@ -80,7 +82,7 @@ func (l *Launcher) Launch(ctx context.Context, wf *spec.Workflow, hash string) (
 func (l *Launcher) recordSkip(wf *spec.Workflow) error {
 	now := time.Now()
 	r := &store.Run{
-		Workflow: wf.Name, State: store.StateSkipped, Trigger: "schedule",
+		Workflow: wf.Name, State: store.StateSkipped, Trigger: "schedule", Origin: l.Origin, PID: os.Getpid(),
 		StartedAt: now, EndedAt: &now,
 		Error: "skipped: a previous run of this workflow was still going (concurrency: skip)",
 	}
@@ -202,6 +204,7 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 	if wf.Schedule == "" {
 		return nil
 	}
+	wf.SourcePath = path
 
 	loc := time.Local
 	if wf.Timezone != "" {
@@ -218,6 +221,14 @@ func (d *Daemon) tickOne(ctx context.Context, path string) error {
 	}
 	d.Seed(wf.Name, next)
 	if !fire {
+		return nil
+	}
+
+	// A run of this workflow is waiting for a person. Starting another would
+	// only pile up more of the same question, so the schedule waits too.
+	if blocked, err := d.Store.BlockedRun(wf.Name); err == nil && blocked != nil {
+		d.logf("cadence: %s is due, but run %d waits for your approval; not starting another (cadence approve %d, or cadence reject %d)",
+			wf.Name, blocked.ID, blocked.ID, blocked.ID)
 		return nil
 	}
 

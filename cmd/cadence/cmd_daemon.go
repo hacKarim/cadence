@@ -22,8 +22,9 @@ import (
 // engineExecutor adapts the engine to the daemon's Executor interface and
 // sends the run's notification once it finishes.
 type engineExecutor struct {
-	store *store.Store
-	out   io.Writer
+	store  *store.Store
+	out    io.Writer
+	origin string
 }
 
 func (x engineExecutor) Execute(ctx context.Context, wf *spec.Workflow, hash string) error {
@@ -31,6 +32,7 @@ func (x engineExecutor) Execute(ctx context.Context, wf *spec.Workflow, hash str
 		MaxParallel: 4,
 		RunRoot:     filepath.Join(dataDir(), "runs"),
 		Trigger:     "schedule",
+		Origin:      x.origin,
 		Log:         x.out,
 	})
 	run, err := e.Run(ctx, wf, hash)
@@ -58,6 +60,14 @@ func notifyRun(ctx context.Context, st *store.Store, wf *spec.Workflow, run *sto
 }
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "install":
+			return cmdDaemonInstall(args[1:], stdout, stderr)
+		case "uninstall":
+			return cmdDaemonUninstall(args[1:], stdout, stderr)
+		}
+	}
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dir := fs.String("dir", filepath.Join(dataDir(), "workflows"), "directory of workflow files to watch")
@@ -78,13 +88,15 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
+	origin := daemonOrigin()
 	d := &schedule.Daemon{
 		Dir:      *dir,
 		Store:    st,
-		Launcher: &schedule.Launcher{Store: st, Exec: engineExecutor{store: st, out: stdout}},
+		Launcher: &schedule.Launcher{Store: st, Origin: origin, Exec: engineExecutor{store: st, out: stdout, origin: origin}},
 		Log:      stdout,
 	}
 
+	reportInterrupted(st, stdout)
 	sb := sandbox.Detect()
 	fmt.Fprintf(stdout, "cadence daemon watching %s (sandbox: %s)\n", *dir, sb.Name())
 	if !sb.Enforced() {
@@ -103,8 +115,28 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	return boolExit(d.Run(ctx, *interval), stderr)
+	// The scheduler announces itself so the interface can say whether
+	// anything is serving the schedules. Failing to is not a reason to stop.
+	if err := st.RegisterDaemon(store.Daemon{PID: os.Getpid(), Origin: origin, Dir: *dir, StartedAt: time.Now()}); err != nil {
+		fmt.Fprintf(stderr, "cadence: %v\n", err)
+	}
+	defer st.UnregisterDaemon(os.Getpid())
+	err = d.Run(ctx, *interval)
+	// Being told to stop cancels the runs in progress, and they need a
+	// moment to stop their steps and record that they were cancelled. Leaving
+	// at once would abandon them as "running" with their locks held.
+	stopped := make(chan struct{})
+	go func() { d.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(stopGrace):
+		fmt.Fprintf(stderr, "cadence: runs were still stopping after %s; leaving them\n", stopGrace)
+	}
+	return boolExit(err, stderr)
 }
+
+// stopGrace is how long a stopping scheduler waits for its runs to wind down.
+const stopGrace = 20 * time.Second
 
 func boolExit(err error, stderr io.Writer) int {
 	if err != nil {

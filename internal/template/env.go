@@ -87,6 +87,17 @@ var funcs = gotemplate.FuncMap{
 	"indent":  indent,
 	"default": func(fallback, v any) any { return orDefault(fallback, v) },
 	"file":    stepFile,
+	"sh":      ShellQuote,
+}
+
+// ShellQuote makes a value one literal word of a shell command: wrapped in
+// single quotes, with any single quote inside it escaped. It is how text
+// that came from somewhere else (an agent's answer, a fetched page, an
+// incoming message) is put into a run: command without being run as part of
+// it. The result must not itself be put inside double quotes, where $( ) and
+// backticks would be live again.
+func ShellQuote(v any) string {
+	return "'" + strings.ReplaceAll(fmt.Sprint(v), "'", `'\''`) + "'"
 }
 
 func toJSON(v any) (string, error) {

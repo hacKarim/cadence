@@ -65,6 +65,30 @@ const (
 	NotifyFailure NotifyEvent = "failure"
 )
 
+// LimitAction decides what a run does when an agent step is refused because
+// the account's usage window is spent.
+type LimitAction string
+
+// Supported usage-limit actions.
+const (
+	// LimitWait parks the run until the window resets, then carries on.
+	LimitWait LimitAction = "wait"
+	// LimitFail treats the refusal as an ordinary failure.
+	LimitFail LimitAction = "fail"
+)
+
+// DefaultLimitMaxWait bounds how long a run waits on a usage limit when the
+// workflow does not say. It covers a five-hour window with room to spare and
+// deliberately does not cover a weekly one: a run that sleeps for days is
+// rarely what a schedule wants.
+const DefaultLimitMaxWait = 6 * time.Hour
+
+// UsageLimitSpec is the workflow's policy for usage limits.
+type UsageLimitSpec struct {
+	Action  LimitAction
+	MaxWait time.Duration
+}
+
 // Backoff describes the delay growth between retries of a step item.
 type Backoff struct {
 	Base   time.Duration
@@ -143,6 +167,20 @@ type Step struct {
 	Retries       int
 	Backoff       *Backoff
 	OnItemFailure ItemFailureMode
+	// NeedsApproval stops the run before this step until a person approves
+	// it. Approval is the question they are shown; it may be empty.
+	NeedsApproval bool
+	Approval      string
+	// NoSandbox runs the step without the OS sandbox: it can read and write
+	// whatever the user can. It is an explicit, per-step choice for work the
+	// sandbox cannot host, such as a headless browser or an agent that has
+	// to work inside its own project. Cwd is the folder such a step runs in,
+	// instead of its private one.
+	NoSandbox bool
+	Cwd       string
+	// Resources names things only one step at a time may use, across every
+	// workflow on the machine: a GPU, a device, an account.
+	Resources []string
 }
 
 // IsAgent reports whether this step invokes an agent rather than a shell command.
@@ -158,8 +196,12 @@ type Workflow struct {
 	Catchup        bool
 	RequireSandbox bool
 	Defaults       Defaults
+	UsageLimit     UsageLimitSpec
 	Notify         *NotifySpec
 	Steps          []Step
+	// SourcePath is the file the workflow was read from, when it was read
+	// from one. It is not part of the file's contents.
+	SourcePath string
 }
 
 // Step returns the step with the given id.

@@ -32,7 +32,16 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		if s.Isolate {
 			line += " isolated"
 		}
+		if s.NoSandbox {
+			line += " NOT SANDBOXED"
+			if s.Cwd != "" {
+				line += " in " + s.Cwd
+			}
+		}
 		fmt.Fprintln(stdout, line)
+	}
+	for _, w := range wf.Warnings() {
+		fmt.Fprintf(stdout, "warning: %s\n", w)
 	}
 	return 0
 }

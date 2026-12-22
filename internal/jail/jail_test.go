@@ -112,6 +112,23 @@ func TestEnvIsConstructedNotInherited(t *testing.T) {
 	}
 }
 
+// The claude CLI finds its stored login by user name. A step without USER is
+// told to log in again even though the credentials are within reach.
+func TestEnvCarriesTheUserName(t *testing.T) {
+	j, _ := Create(t.TempDir(), "a", 0)
+	parent := []string{"PATH=/bin", "HOME=/home/x", "USER=x", "LOGNAME=x"}
+	env, err := j.Env(spec.Step{ID: "a"}, template.Scope{}, parent)
+	if err != nil {
+		t.Fatalf("Env: %v", err)
+	}
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	for _, want := range []string{"\nUSER=x\n", "\nLOGNAME=x\n"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("environment lacks %q", strings.TrimSpace(want))
+		}
+	}
+}
+
 func TestEnvCarriesAgentCredentials(t *testing.T) {
 	j, _ := Create(t.TempDir(), "a", 0)
 	agent := spec.Step{ID: "a", Agent: &spec.AgentSpec{Prompt: "p"}}
@@ -326,5 +343,35 @@ func TestMetaDirForFindsTheEngineLogs(t *testing.T) {
 	}
 	if MetaDirFor("") != "" {
 		t.Error("MetaDirFor on an empty path should stay empty")
+	}
+}
+
+// The claude CLI writes a file to /tmp after every shell command an agent
+// runs, wherever TMPDIR points. A sandboxed step may not write there, so the
+// CLI is told to use the step's own temp directory, whatever the parent set.
+func TestAgentStepKeepsTheCLIsTempFilesInItsOwnDirectory(t *testing.T) {
+	j, _ := Create(t.TempDir(), "a", 0)
+	parent := []string{"CLAUDE_CODE_TMPDIR=/host/tmp", "PATH=/bin"}
+	agent, err := j.Env(spec.Step{ID: "a", Agent: &spec.AgentSpec{Prompt: "p"}}, template.Scope{}, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, kv := range agent {
+		if strings.HasPrefix(kv, "CLAUDE_CODE_TMPDIR=") {
+			found = true
+			if kv != "CLAUDE_CODE_TMPDIR="+j.Tmp {
+				t.Errorf("agent step has %q, want the step's own temp directory %q", kv, j.Tmp)
+			}
+		}
+	}
+	if !found {
+		t.Error("agent step has no CLAUDE_CODE_TMPDIR")
+	}
+	shell, _ := j.Env(spec.Step{ID: "a", Run: "true"}, template.Scope{}, parent)
+	for _, kv := range shell {
+		if strings.HasPrefix(kv, "CLAUDE_CODE_TMPDIR=") {
+			t.Errorf("a shell step was given %q", kv)
+		}
 	}
 }

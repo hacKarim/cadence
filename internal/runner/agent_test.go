@@ -60,7 +60,7 @@ func TestAgentPassesModelAndAllowedTools(t *testing.T) {
 	}
 	args, _ := os.ReadFile(cap + ".args")
 	s := string(args)
-	for _, want := range []string{"--print", "--output-format json", "--model claude-opus-5", "--allowed-tools Read,WebSearch"} {
+	for _, want := range []string{"--print", "--output-format stream-json", "--verbose", "--model claude-opus-5", "--allowed-tools Read,WebSearch"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("argv %q is missing %q", s, want)
 		}

@@ -260,8 +260,20 @@ invocation).
 | `on_item_failure` | `continue` (default) or `fail_fast` |
 
 Templates are Go `text/template` with a small fixed helper set: `json`, `trim`,
-`lines`, `indent`, `default`, `file`. Nothing in it can read the filesystem or
-shell out.
+`lines`, `indent`, `default`, `file`, `sh`. Nothing in it can read the
+filesystem or shell out.
+
+**Quote what you put into a command.** A step's result is text from outside
+the workflow: an agent's answer, a page, an incoming message. Substituted into
+`run:` as it is, a quote or `$( )` in it becomes part of the command. `sh`
+turns a value into one literal shell word:
+
+```yaml
+run: ./publish.sh --title {{ sh .steps.write.outputs.title }}   # no quotes around it
+```
+
+`cadence validate` and `cadence run` warn about a result or item used in
+`run:` without it, or with it inside double quotes.
 
 **References are checked before anything runs.** The validator walks each
 template and rejects a workflow where a step reads `.steps.<id>` that is not in
@@ -301,9 +313,71 @@ cadence validate <workflow.yaml> parse and check without running
 cadence runs [workflow]          recent runs
 cadence logs <run-id> [step]     what a run produced
 cadence daemon [--dir DIR]       background scheduler
+cadence daemon install           run the scheduler as a service, from login on
+cadence daemon uninstall         stop the service and remove it
 cadence doctor                   sandbox backend and CLI status
 cadence cache prune
 ```
+
+### The interface
+
+`cadence` with no arguments opens a two-pane interface that refreshes every
+second. Runs are listed on the left; the selected run's steps and the selected
+step's output are on the right. It works with the keyboard or the mouse.
+
+- **Runs tab.** Runs are listed under the day they started, each with its
+  start time and duration. The detail pane shows where the run was started
+  from, what it used (input, output and cached tokens, cost, harness and
+  model) and a row per step with its state, harness, fan-out progress,
+  retries, duration, tokens, cost, and a bar for its share of the run's time.
+- **Six views of a run.** The lower half of the detail pane switches with
+  `v` (or a click on its tabs):
+  - *output*: what the selected step printed or answered.
+  - *activity*: what an agent step did, as it happens: each tool call with
+    its argument, result and duration, what the agent said, and the same for
+    every sub-agent, indented. It is shown by itself while an agent is at
+    work, and follows the newest line until you scroll away.
+  - *agents*: the main agent and the sub-agents it started, with each one's
+    type, state, tokens, tool calls, duration, whether it ran in the
+    background, and what it reported.
+  - *files*: the folder the step ran in, what it may reach outside it, the
+    files it created, modified and deleted there, and the files it was
+    given. For an agent step it also lists the files its tools read, wrote
+    and searched. Files a shell command only reads, or touches outside the
+    step's folder, are not traced.
+  - *timeline*: every step on one time axis, with a bar per sub-agent under
+    the agent step that started it.
+  - *flow*: the workflow's graph, stage by stage, each step coloured by its
+    state, and which steps each one needs.
+- **Filter, group, search.** `f` cycles all, failed, ok and active. `o` groups
+  the list by day, workflow, harness, state, trigger or origin, each section
+  with its count and success rate. `/` narrows the list to a workflow by name.
+- **Origin.** Every run records where it was started: `cadence run` in a
+  terminal, `cadence run` in the background (a script, cron), the daemon in a
+  terminal, or the daemon as a service.
+- **Workflows tab.** Each workflow with a strip of its recent outcomes and the
+  time to its next scheduled run. The detail pane shows the schedule, the next
+  run, the concurrency and usage-limit policy, the success rate, average
+  duration, total cost and tokens, the steps, and the recent runs. `enter`
+  jumps to that workflow's runs.
+- **Header.** Totals across the history: succeeded, failed, running, waiting
+  on a usage limit, total cost and tokens, the sandbox in effect, and whether
+  a scheduler is up. A schedule nobody is serving shows as `scheduler off`.
+- **Scheduler switch.** `s`, or a click on the scheduler's status, turns the
+  scheduler on or off after asking. On macOS it starts in a new Terminal
+  window, so it stays something you can see and close; elsewhere, or with
+  `CADENCE_SCHEDULER=background`, it starts detached and logs to
+  `~/.cadence/daemon.log`. Turning it off cancels the runs it is in the
+  middle of. A scheduler installed as a service is not stopped from here,
+  because the service manager would start it again: use
+  `cadence daemon uninstall`.
+
+Agent steps ask the CLI for its message stream (`--output-format stream-json`),
+which is what the activity, agents and timeline views read. Runs made before
+that kept only the final answer and show no activity.
+
+`?` lists every key. The selection follows the newest run until you pick an
+older one, and then stays on the run you picked as new ones arrive.
 
 ### Caching and resume
 
@@ -322,6 +396,106 @@ items finished is re-run in full, because only whole successful steps are
 inherited. `cache: always` on that step makes the finished items free on the
 second attempt, which is the way to get item-level resume today.
 
+### Usage limits
+
+A subscription has a usage window, and a scheduled workflow will sooner or
+later run into the end of one. That is not a failure of the step, so `cadence`
+does not treat it as one. When the agent CLI reports that a call was refused
+by a usage limit, the item is parked as `waiting` until the window resets and
+then carries on:
+
+```
+cadence: step "analyse" item 3 parked: five_hour limit reached, resets Tue 19:49 CET; waiting until Tue 19:50 CET
+```
+
+- **The wait costs no retry.** `retries` is for steps that fail on their own
+  account. A step with `retries: 0` still waits out a limit.
+- **The reset time comes from the CLI**, as a timestamp in its structured
+  output, with the printed banner as a fallback for older versions. If neither
+  says when, `cadence` tries again every 30 minutes.
+- **The interrupted session is continued**, not restarted, so the work an
+  agent had already done is not paid for twice. If the session cannot be
+  continued the step starts afresh, also without spending a retry.
+- **The limit belongs to the account, not the step.** Once one item meets it,
+  every other agent item in the run waits for the same reset rather than
+  calling out to be refused. Shell steps keep running, and parked items give
+  up their `max_parallel` slot while they wait.
+
+```yaml
+usage_limit:
+  action: wait     # wait (default) or fail
+  max_wait: 6h     # default; the longest a run will wait in total
+```
+
+The default `max_wait` covers a five-hour window and deliberately does not
+cover a weekly one: a limit that resets in three days fails the run, with a
+message that says so, instead of holding it open for three days. Raise
+`max_wait` if that is what you want.
+
+The wait happens inside the running process. If that process is killed while
+parked, the run is recorded as interrupted and `--resume` picks it up.
+
+### Running a step outside the sandbox
+
+Some work cannot be hosted by the sandbox: a headless browser, or an agent
+that has to work inside its own project with that project's instructions and
+hooks. A step can opt out, and can then name the folder it runs in:
+
+```yaml
+- id: render
+  sandbox: false
+  cwd: ~/Code/site          # optional; without it the step runs in its own folder
+  run: npm run build
+```
+
+Such a step can read and change anything you can. It is always a per-step
+choice written in the workflow, never a default: `cadence validate` and
+`cadence run` name every step that makes it, the interface shows it in the
+files view, and a workflow with `require_sandbox: true` refuses it. The step
+still gets the allowlisted environment and its own `out/` folder
+(`$CADENCE_OUT`) for results. File changes are tracked in the step's own
+folder only, so what it does in `cwd` is not listed.
+
+### Approval
+
+A step marked `approval` does not run until you say so:
+
+```yaml
+- id: post
+  needs: [render]
+  approval: "Publish this release?"   # or just: true
+  run: ./post.sh
+```
+
+The run does everything that does not depend on that step, then stops as
+`blocked`, and `cadence run` exits with status 3. Nothing is left running.
+
+```sh
+cadence approve 12    # continue: a new run reuses what run 12 finished
+cadence reject 12     # or end it
+```
+
+In the interface a waiting run is marked `!`, the header counts the runs that
+need you, and `a` or `x` on the selected run approves or rejects it after
+asking. While a run of a workflow waits, the scheduler does not start another
+run of it: the same question is not asked twice. Approving is refused if the
+workflow file changed since the run stopped, because what would run is no
+longer what you were asked about.
+
+### Shared resources
+
+`resources` names things only one step at a time may use, across every
+workflow on the machine:
+
+```yaml
+- id: post
+  resources: [gpu]
+  run: ./post.sh
+```
+
+A step waits, shown as `waiting` with the holder named, until the resource is
+free. A resource held by a process that died is taken over.
+
 ### Scheduling
 
 `concurrency` decides what a trigger does while a previous run is still going:
@@ -332,6 +506,18 @@ and the daemon cannot start the same workflow twice.
 Schedules missed while the daemon was down are dropped by default. A week of
 downtime should not launch 120 agent runs. `catchup: true` fires once to cover
 the gap, never once per missed slot.
+
+`cadence daemon install` registers the scheduler with the operating system: a
+launchd agent on macOS, a systemd user service on Linux. It starts at login,
+is restarted if it exits, and logs to `~/.cadence/daemon.log`. `--dry-run`
+prints the service definition without installing it. The `PATH` in effect when
+you install is written into the service, since that is what finds the agent
+CLI; reinstall after moving it.
+
+A lock records the process that holds it. If that process is gone, because it
+was killed or the machine rebooted under it, the next trigger takes the lock
+over and marks the abandoned run as interrupted, so one crash cannot leave a
+workflow locked and every later schedule skipped.
 
 ## Permissions
 
@@ -351,10 +537,15 @@ have to ask.
 ## Known limits
 
 - **Agent credentials must be reachable from inside the jail.** On macOS the
-  Claude CLI keeps its credentials in the keychain, which a `sandbox-exec` jail
-  cannot reach. Either put an API key in the step's `env:`, or set
-  `CADENCE_SANDBOX=confined` to accept the weaker backend. `doctor` and the
-  interface both report when that override is in effect.
+  Claude CLI keeps its login in the keychain and looks it up by user name.
+  Agent steps are granted the keychain directory, and every step inherits
+  `USER`, so a subscription login works inside a `sandbox-exec` jail. On a
+  machine where it does not, put an API key in the step's `env:`.
+- **A usage-limit wait does not outlive its process.** A parked run resumes
+  on its own only while the `cadence` process that parked it is alive. After
+  a crash or reboot it is marked interrupted and needs `--resume`.
+- **The machine has to be awake.** Neither the daemon nor a parked run wakes
+  a sleeping laptop; a wait that ends during sleep is noticed on wake.
 - **Agent steps are granted their CLI's own configuration and temp
   directories.** They have to be, or the process cannot start. This is a
   documented widening: an agent step with file tools can reach its own CLI
@@ -389,6 +580,9 @@ Shipped, with tests:
 - [x] Cron with timezone, `concurrency: skip`, `catchup`, and a daemon whose
       lock lives in the database, so a manual run cannot race it
 - [x] Per-item `timeout`, `retries` and exponential `backoff`
+- [x] Usage limits: park until the reset, continue the session, no retry spent
+- [x] `daemon install` as a launchd or systemd service, and takeover of a
+      lock whose holder has exited
 - [x] Slack or Discord webhook notification on run events
 - [x] Interactive interface, plus `validate`, `doctor`, `runs`, `logs`,
       `cache prune`

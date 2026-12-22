@@ -55,18 +55,23 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
+	for _, w := range wf.Warnings() {
+		fmt.Fprintf(stderr, "warning: %s\n", w)
+	}
 	st, err := openStore()
 	if err != nil {
 		fmt.Fprintf(stderr, "open store: %v\n", err)
 		return 1
 	}
 	defer st.Close()
+	reportInterrupted(st, stderr)
 
 	e := newEngine(st, engine.Options{
 		MaxParallel: *maxPar,
 		Force:       *force,
 		ResumeFrom:  *resume,
 		RunRoot:     filepath.Join(dataDir(), "runs"),
+		Origin:      runOrigin(),
 		Log:         stderr,
 	})
 
@@ -98,11 +103,18 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if run.Error != "" {
 		fmt.Fprintf(stdout, "%s\n", run.Error)
 	}
-	if run.State != store.StateSucceeded {
-		return 1
+	switch run.State {
+	case store.StateSucceeded:
+		return 0
+	case store.StateBlocked:
+		return exitNeedsApproval
 	}
-	return 0
+	return 1
 }
+
+// exitNeedsApproval is the exit status of a run that stopped for approval:
+// not a success, since the work is not done, and not a failure either.
+const exitNeedsApproval = 3
 
 // manualExecutor runs the workflow once and keeps the resulting run so the
 // command can report it after the launcher returns.

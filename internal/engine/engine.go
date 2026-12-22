@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ type Options struct {
 	ResumeFrom  int64
 	RunRoot     string
 	Trigger     string
+	Origin      string // where the run is started from; see store.Origin*
 	Clock       Clock
 	Log         io.Writer
 }
@@ -45,6 +47,8 @@ type Engine struct {
 	sb      sandbox.Sandbox
 	opt     Options
 	sem     chan struct{}
+	limit   spec.UsageLimitSpec
+	gate    limitGate
 }
 
 // New builds an engine.
@@ -84,6 +88,10 @@ type runState struct {
 	// inherited holds the items of steps that already succeeded in the run
 	// being resumed. Those steps are not executed again.
 	inherited map[string][]store.StepItem
+	// blocked lists the steps that stopped for approval; held is the same
+	// set, for telling them apart from the steps that failed.
+	blocked []string
+	held    map[string]bool
 }
 
 // scope snapshots the completed steps a template may read.
@@ -135,7 +143,7 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 
 	run := &store.Run{
 		Workflow: wf.Name, WorkflowHash: wfHash, State: store.StateRunning,
-		Trigger: e.opt.Trigger, RunDir: runDir, StartedAt: time.Now(),
+		Trigger: e.opt.Trigger, Origin: e.opt.Origin, PID: os.Getpid(), WorkflowPath: wf.SourcePath, RunDir: runDir, StartedAt: time.Now(),
 	}
 	if e.opt.ResumeFrom != 0 {
 		from := e.opt.ResumeFrom
@@ -152,11 +160,20 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 		failed:    map[string]bool{},
 		stepRows:  map[string]*store.StepRun{},
 		inherited: inherited,
+		held:      map[string]bool{},
 	}
 
 	// One global semaphore bounds how many step items execute at once, across
 	// every step that happens to be ready together.
 	e.sem = make(chan struct{}, e.opt.MaxParallel)
+	e.limit = wf.UsageLimit
+	if e.limit.Action == "" {
+		e.limit.Action = spec.LimitWait
+	}
+	if e.limit.MaxWait == 0 {
+		e.limit.MaxWait = spec.DefaultLimitMaxWait
+	}
+	e.gate = limitGate{}
 
 	g := graph.New(wf.Steps)
 	cancelled := false
@@ -193,6 +210,13 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 				return e.finish(run, store.StateFailed, o.err.Error()), nil
 			}
 			rs.done[o.id] = true
+			if o.state == store.StateBlocked {
+				// Nothing after a step waiting for approval may run, which
+				// is what a failure also means to the graph; but it is
+				// remembered apart, because nothing went wrong.
+				rs.blocked = append(rs.blocked, o.id)
+				rs.held[o.id] = true
+			}
 			if !o.state.OK() {
 				rs.failed[o.id] = true
 			}
@@ -210,6 +234,17 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 	switch {
 	case cancelled || ctx.Err() != nil:
 		return e.finish(run, store.StateCancelled, "run cancelled"), nil
+	case len(rs.failed) > len(rs.held):
+		// Something really failed. That is the news, even if another step
+		// is also waiting for approval; resuming will reach the gate again.
+		for id := range rs.held {
+			delete(rs.failed, id)
+		}
+		return e.finish(run, store.StateFailed, e.failureSummary(rs)), nil
+	case len(rs.blocked) > 0:
+		sort.Strings(rs.blocked)
+		return e.finish(run, store.StateBlocked, fmt.Sprintf("waiting for your approval of %s; approve with: cadence approve %d",
+			strings.Join(rs.blocked, ", "), run.ID)), nil
 	case len(rs.failed) > 0:
 		return e.finish(run, store.StateFailed, e.failureSummary(rs)), nil
 	default:
@@ -225,13 +260,19 @@ func (e *Engine) markUnreached(wf *spec.Workflow, rs *runState, cancelled bool) 
 	if cancelled {
 		state = store.StateCancelled
 	}
+	// A step that only waits behind an approval has not been skipped: it
+	// will run once the approval is given.
+	onlyHeld := !cancelled && len(rs.blocked) > 0 && len(rs.failed) == len(rs.held)
 	for i := range wf.Steps {
 		id := wf.Steps[i].ID
 		if rs.done[id] {
 			continue
 		}
 		row := &store.StepRun{RunID: rs.run.ID, StepID: id, State: state}
-		if state == store.StateSkipped {
+		switch {
+		case onlyHeld:
+			row.State, row.Note = store.StatePending, "waits for the approval of "+strings.Join(rs.blocked, ", ")
+		case state == store.StateSkipped:
 			row.Note = "skipped: an earlier step failed"
 		}
 		if err := e.store.CreateStepRun(row); err != nil {
@@ -309,6 +350,7 @@ func (e *Engine) inheritStep(rs *runState, st *spec.Step, items []store.StepItem
 			StepRunID: row.ID, Index: old.Index, State: store.StateCached,
 			JailDir: old.JailDir, CacheKey: old.CacheKey, Result: old.Result,
 			Excerpt: old.Excerpt, Outputs: old.Outputs,
+			Harness: old.Harness, Model: old.Model,
 			StartedAt: &now, EndedAt: &now,
 		}
 		_ = e.store.CreateItem(it)
@@ -345,6 +387,31 @@ func (e *Engine) runStep(ctx context.Context, wf *spec.Workflow, st *spec.Step, 
 			_ = e.store.UpdateStepRun(row)
 			rs.setView(st.ID, template.StepView{})
 			return store.StateSkipped, nil
+		}
+	}
+
+	// The gate comes after `if`: a step that would not run asks nothing.
+	if st.NeedsApproval {
+		approved := false
+		if e.opt.ResumeFrom != 0 {
+			ok, err := e.store.Approved(e.opt.ResumeFrom, st.ID)
+			if err != nil {
+				return store.StateFailed, err
+			}
+			approved = ok
+		}
+		if !approved {
+			row, err := e.newStepRow(rs, st.ID, store.StateBlocked)
+			if err != nil {
+				return store.StateFailed, err
+			}
+			row.Note = "needs your approval"
+			if st.Approval != "" {
+				row.Note += ": " + st.Approval
+			}
+			_ = e.store.UpdateStepRun(row)
+			e.logf("step %q needs approval; the run stops here", st.ID)
+			return store.StateBlocked, nil
 		}
 	}
 
@@ -424,6 +491,17 @@ func (e *Engine) runStep(ctx context.Context, wf *spec.Workflow, st *spec.Step, 
 	e.finishStep(row, state, msg)
 	rs.setView(st.ID, viewFor(results))
 	return state, nil
+}
+
+// AgentHarness names the one agent backend there is. A second backend adds a
+// second name here; shell steps are "shell".
+const AgentHarness = "claude"
+
+func harnessFor(st *spec.Step) string {
+	if st.IsAgent() {
+		return AgentHarness
+	}
+	return "shell"
 }
 
 func perStepBound(st *spec.Step, global int) int {
@@ -537,10 +615,16 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 	if err != nil {
 		return nil, err
 	}
+	if st.NoSandbox && index == 0 {
+		e.logf("step %q runs without the sandbox, as its workflow asks", st.ID)
+	}
 	start := time.Now()
 	item := &store.StepItem{
 		StepRunID: rs.stepRow(st.ID).ID, Index: index, State: store.StateRunning,
 		JailDir: j.Out, StartedAt: &start,
+		// Recorded before the item runs, not after: a reader watching a step
+		// at work needs to know it is an agent to follow what it is doing.
+		Harness: harnessFor(st),
 	}
 	if err := e.store.CreateItem(item); err != nil {
 		return nil, err
@@ -577,6 +661,7 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 		rendered = req.Script
 	}
 
+	item.Harness = harnessFor(st)
 	rn, ok := e.runners[kind]
 	if !ok {
 		return nil, fmt.Errorf("no runner registered for %q steps", kind)
@@ -609,7 +694,16 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 		}
 	}
 
+	// What the working directory holds is noted before and after, so a reader
+	// can see what the step created, changed and removed. It is a record for
+	// people: failing to write it does not fail the step.
+	if err := e.holdResources(ctx, st, rs, item); err != nil {
+		return fail(err.Error())
+	}
+	staged, _ := j.RecordStaged()
 	res, runErr := e.attempt(ctx, rn, req, st, item)
+	_ = j.RecordChanges(staged)
+	e.releaseResources(st, rs)
 	if runErr != nil {
 		return fail(runErr.Error())
 	}
@@ -618,6 +712,8 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 	item.EndedAt = &end
 	item.ExitCode = res.ExitCode
 	item.InputTokens, item.OutputTokens, item.CostUSD = res.InputTokens, res.OutputTokens, res.CostUSD
+	item.CacheReadTokens, item.CacheWriteTokens = res.CacheReadTokens, res.CacheWriteTokens
+	item.Turns, item.Model = res.Turns, res.Model
 	item.Excerpt = excerpt(res.Stdout)
 
 	if ctx.Err() != nil {
@@ -671,6 +767,9 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 // attempt runs the request, retrying execution failures with backoff. Retries
 // are per item: a step fanning out over forty candidates gives each of them
 // its own budget.
+//
+// A usage limit is not a failure and does not spend a retry. The item is
+// parked until the limit resets and then continues the same agent session.
 func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Request, st *spec.Step, item *store.StepItem) (*runner.Result, error) {
 	attempts := st.Retries + 1
 	if attempts < 1 {
@@ -684,8 +783,24 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 
 	var res *runner.Result
 	var lastErr error
-	for n := 0; n < attempts; n++ {
+	var waited time.Duration
+	limitWaits := 0
+	var parkedUntil time.Time
+	for n := 0; n < attempts; {
 		item.Attempt = n
+		if st.IsAgent() {
+			// Another item may already have found the limit. Starting this one
+			// only to be refused would spend a call to learn nothing.
+			// An instant this item has already waited for is not waited for
+			// twice.
+			if until := e.gate.get(); until.After(e.opt.Clock.Now()) && until.After(parkedUntil) {
+				e.park(ctx, st.ID, item, until, "usage limit reached by another step")
+				parkedUntil = until
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
 		res, lastErr = rn.Run(ctx, req)
 		if lastErr == nil && res != nil && res.ExitCode == 0 && !res.TimedOut {
 			return res, nil
@@ -693,9 +808,34 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 		if ctx.Err() != nil {
 			break
 		}
-		if n < attempts-1 {
-			e.opt.Clock.Sleep(backoffFor(base, factor, max, n))
+		if res != nil && res.Limit != nil {
+			until, why := e.limitDeadline(res.Limit, waited, limitWaits)
+			if why != "" {
+				res.Stderr = why
+				return res, nil
+			}
+			waited += until.Sub(e.opt.Clock.Now())
+			limitWaits++
+			e.gate.raise(until)
+			e.park(ctx, st.ID, item, until, res.Limit.String())
+			parkedUntil = until
+			if ctx.Err() != nil {
+				break
+			}
+			req.ResumeSession = res.SessionID
+			continue
 		}
+		if req.ResumeSession != "" {
+			// Continuing the interrupted session did not work, which says
+			// nothing about the step itself. Start it afresh, for free.
+			e.logf("step %q item %d: could not continue its session, starting again", st.ID, item.Index)
+			req.ResumeSession = ""
+			continue
+		}
+		if n < attempts-1 {
+			e.sleep(ctx, backoffFor(base, factor, max, n))
+		}
+		n++
 	}
 	if res == nil {
 		if lastErr == nil {

@@ -21,9 +21,13 @@ usage:
   cadence run <workflow.yaml> [--resume <run-id>] [--force] [--max-parallel N]
   cadence validate <workflow.yaml>
   cadence runs [workflow]
+  cadence approve <run-id>     continue a run that stopped for your approval
+  cadence reject <run-id>      end it instead
   cadence logs <run-id> [step]
   cadence            launch the interactive interface
   cadence daemon [--dir DIR] [--interval 10s]
+  cadence daemon install [--dir DIR] [--interval 10s] [--dry-run]
+  cadence daemon uninstall
   cadence doctor
   cadence cache prune [--older-than 168h]
   cadence version
@@ -41,6 +45,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdValidate(args[1:], stdout, stderr)
 	case "runs":
 		return cmdRuns(args[1:], stdout, stderr)
+	case "approve":
+		return cmdApprove(args[1:], stdout, stderr)
+	case "reject":
+		return cmdReject(args[1:], stdout, stderr)
 	case "logs":
 		return cmdLogs(args[1:], stdout, stderr)
 	case "daemon":
@@ -93,6 +101,9 @@ func loadWorkflow(path string) (*spec.Workflow, string, error) {
 	}
 	if err := wf.Validate(); err != nil {
 		return nil, "", fmt.Errorf("%s:\n%w", path, err)
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		wf.SourcePath = abs
 	}
 	sum := sha256.Sum256(b)
 	return wf, hex.EncodeToString(sum[:]), nil

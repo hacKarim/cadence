@@ -14,6 +14,13 @@ type FakeResponse struct {
 	Err       error
 	Delay     time.Duration
 	FailTimes int // fail this many calls before succeeding
+	// LimitTimes makes the first N calls report a usage limit, described by
+	// Limit, before the rest of the script applies.
+	LimitTimes int
+	Limit      *UsageLimit
+	// ResumeFails fails any call that continues a session, to exercise the
+	// engine's fallback to a fresh attempt.
+	ResumeFails bool
 }
 
 // Fake is a Runner for tests: it records every call, scripts outcomes per
@@ -73,6 +80,17 @@ func (f *Fake) Run(ctx context.Context, r Request) (*Result, error) {
 	if resp.Err != nil {
 		return nil, resp.Err
 	}
+	if n < resp.LimitTimes {
+		lim := resp.Limit
+		if lim == nil {
+			lim = &UsageLimit{}
+		}
+		return &Result{Stderr: lim.String(), ExitCode: 1, Limit: lim, SessionID: "session-" + r.Step.ID}, nil
+	}
+	if resp.ResumeFails && r.ResumeSession != "" {
+		return &Result{Stderr: "no conversation found", ExitCode: 1}, nil
+	}
+	n -= resp.LimitTimes
 	// FailTimes means "fail the first N calls, then succeed", so once the
 	// budget is spent the scripted failure code no longer applies.
 	if resp.FailTimes > 0 {

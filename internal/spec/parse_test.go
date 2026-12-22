@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,5 +301,121 @@ func TestParseLeavesUnsetVariablesVisible(t *testing.T) {
 	}
 	if wf.Notify.Slack != "" {
 		t.Errorf("slack = %q, want empty so an unset variable is not posted as a literal", wf.Notify.Slack)
+	}
+}
+
+func TestUsageLimitDefaultsToWaiting(t *testing.T) {
+	wf, err := Parse([]byte("name: w\nsteps:\n  - id: a\n    run: echo a\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.UsageLimit.Action != LimitWait || wf.UsageLimit.MaxWait != DefaultLimitMaxWait {
+		t.Errorf("usage_limit = %+v, want wait with the default max_wait", wf.UsageLimit)
+	}
+}
+
+func TestUsageLimitIsParsed(t *testing.T) {
+	wf, err := Parse([]byte("name: w\nusage_limit:\n  action: fail\n  max_wait: 90m\nsteps:\n  - id: a\n    run: echo a\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.UsageLimit.Action != LimitFail || wf.UsageLimit.MaxWait != 90*time.Minute {
+		t.Errorf("usage_limit = %+v, want fail / 90m", wf.UsageLimit)
+	}
+}
+
+func TestUsageLimitRejectsBadValues(t *testing.T) {
+	for _, doc := range []string{
+		"name: w\nusage_limit:\n  action: retry\nsteps: []\n",
+		"name: w\nusage_limit:\n  max_wait: soon\nsteps: []\n",
+		"name: w\nusage_limit:\n  max_wait: -1h\nsteps: []\n",
+	} {
+		if _, err := Parse([]byte(doc)); err == nil {
+			t.Errorf("parsed %q, want an error", doc)
+		}
+	}
+}
+
+func TestApprovalAndResourcesParse(t *testing.T) {
+	wf, err := Parse([]byte(`
+name: w
+steps:
+  - id: a
+    approval: true
+    resources: [gpu, deploy-account]
+    run: x
+  - id: b
+    approval: "Send it?"
+    run: y
+  - id: c
+    approval: false
+    run: z
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := wf.Steps[0], wf.Steps[1], wf.Steps[2]
+	if !a.NeedsApproval || a.Approval != "" || len(a.Resources) != 2 || a.Resources[0] != "gpu" {
+		t.Errorf("a = %+v", a)
+	}
+	if !b.NeedsApproval || b.Approval != "Send it?" {
+		t.Errorf("b: needs=%v question=%q", b.NeedsApproval, b.Approval)
+	}
+	if c.NeedsApproval {
+		t.Error("approval: false gated the step")
+	}
+	if err := wf.Validate(); err != nil {
+		t.Errorf("valid workflow rejected: %v", err)
+	}
+	if _, err := Parse([]byte("name: w\nsteps:\n  - id: a\n    approval: [1]\n    run: x\n")); err == nil {
+		t.Error("approval: [1] was accepted")
+	}
+	bad, _ := Parse([]byte("name: w\nsteps:\n  - id: a\n    resources: [\"My GPU\"]\n    run: x\n"))
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "not a resource name") {
+		t.Errorf("a resource name with a space and capitals was accepted: %v", err)
+	}
+}
+
+func TestSandboxCanBeTurnedOffPerStep(t *testing.T) {
+	wf, err := Parse([]byte(`
+name: w
+steps:
+  - id: render
+    sandbox: false
+    cwd: ~/Code/site
+    run: npm run render
+  - id: plain
+    run: x
+  - id: explicit
+    sandbox: true
+    run: y
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := wf.Steps[0]; !s.NoSandbox || s.Cwd != "~/Code/site" {
+		t.Errorf("render = %+v", s)
+	}
+	if wf.Steps[1].NoSandbox || wf.Steps[2].NoSandbox {
+		t.Error("a step that did not ask lost its sandbox")
+	}
+	if err := wf.Validate(); err != nil {
+		t.Errorf("valid workflow rejected: %v", err)
+	}
+	if w := wf.Warnings(); len(w) != 1 || !strings.Contains(w[0], `step "render": sandbox: false`) || !strings.Contains(w[0], "~/Code/site") {
+		t.Errorf("warnings = %q, want the unsandboxed step named", w)
+	}
+	for bad, want := range map[string]string{
+		"name: w\nsteps:\n  - id: a\n    cwd: /tmp/x\n    run: x\n":                           "only for a step with sandbox: false",
+		"name: w\nsteps:\n  - id: a\n    sandbox: false\n    cwd: relative/x\n    run: x\n":   "must be an absolute path",
+		"name: w\nrequire_sandbox: true\nsteps:\n  - id: a\n    sandbox: false\n    run: x\n": "require_sandbox",
+	} {
+		w, err := Parse([]byte(bad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Validate(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want it to mention %q", bad, err, want)
+		}
 	}
 }
