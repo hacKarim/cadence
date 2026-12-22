@@ -50,30 +50,36 @@ func AgentSupportPaths() []string {
 // policyFor builds the sandbox policy for a step: the paths its own spec
 // declares, plus the agent CLI's support paths when it is an agent step.
 func policyFor(st spec.Step, isAgent bool) sandbox.Policy {
-	return policyForBinary(st, "")
+	return policyForBinary(st, "", nil)
 }
 
 // policyForBinary is policyFor plus the directory the agent binary lives in.
 // An npm, nvm or ~/.local install sits outside every system path the sandbox
 // binds, so without this the agent cannot be executed at all.
-func policyForBinary(st spec.Step, bin string) sandbox.Policy {
+func policyForBinary(st spec.Step, bin string, support []string) sandbox.Policy {
 	isAgent := st.IsAgent()
-	var paths []string
+	var paths, readOnly []string
 	if isAgent {
-		paths = append(paths, AgentSupportPaths()...)
+		paths = append(paths, support...)
 		if bin != "" {
 			if resolved, err := exec.LookPath(bin); err == nil {
 				bin = resolved
 			}
+			// Read and execute only: the binary usually sits in a directory
+			// shared with other programs, and a step that could write there
+			// could replace one of them.
 			if abs, err := filepath.Abs(bin); err == nil {
-				paths = append(paths, filepath.Dir(abs))
+				readOnly = append(readOnly, filepath.Dir(abs))
+				if real, err := filepath.EvalSymlinks(abs); err == nil && filepath.Dir(real) != filepath.Dir(abs) {
+					readOnly = append(readOnly, filepath.Dir(real))
+				}
 			}
 		}
 	}
 	for _, a := range st.Allow {
 		paths = append(paths, expandHome(a))
 	}
-	return sandbox.Policy{ReadWrite: paths}
+	return sandbox.Policy{ReadWrite: paths, ReadOnly: readOnly}
 }
 
 func expandHome(p string) string {
@@ -161,7 +167,7 @@ func (a agentRunner) Run(ctx context.Context, r Request) (*Result, error) {
 	ctx, cancel := withTimeout(ctx, r.Timeout)
 	defer cancel()
 
-	cmd, err := backendFor(a.sb, r.Step).Wrap(ctx, r.Jail, a.argv(r), policyForBinary(r.Step, a.bin))
+	cmd, err := backendFor(a.sb, r.Step).Wrap(ctx, r.Jail, a.argv(r), policyForBinary(r.Step, a.bin, AgentSupportPaths()))
 	if err != nil {
 		return nil, err
 	}

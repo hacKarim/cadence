@@ -28,11 +28,20 @@ func claudeBin() string {
 	return "claude"
 }
 
+// opencodeBin is the opencode binary, overridable the same way.
+func opencodeBin() string {
+	if b := os.Getenv("CADENCE_OPENCODE_BIN"); b != "" {
+		return b
+	}
+	return "opencode"
+}
+
 func newEngine(st *store.Store, opt engine.Options) *engine.Engine {
 	sb := sandbox.Detect()
 	return engine.New(st, map[string]runner.Runner{
-		"shell": runner.NewShell(sb),
-		"agent": runner.NewAgent(sb, claudeBin()),
+		"shell":                         runner.NewShell(sb),
+		"agent":                         runner.NewAgent(sb, claudeBin()),
+		"agent:" + spec.BackendOpenCode: runner.NewOpenCode(sb, opencodeBin()),
 	}, sb, opt)
 }
 
@@ -45,12 +54,20 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
+	// Flags may also follow the file: cadence run wf.yaml --resume 12.
+	var files []string
+	for rest := fs.Args(); len(rest) > 0; rest = fs.Args() {
+		files = append(files, rest[0])
+		if err := fs.Parse(rest[1:]); err != nil {
+			return 2
+		}
+	}
+	if len(files) != 1 {
 		fmt.Fprintln(stderr, "usage: cadence run <workflow.yaml> [--resume ID] [--force] [--max-parallel N]")
 		return 2
 	}
 
-	wf, hash, err := loadWorkflow(fs.Arg(0))
+	wf, hash, err := loadWorkflow(files[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1

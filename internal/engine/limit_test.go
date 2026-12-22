@@ -227,3 +227,17 @@ func (c *hookClock) Sleep(d time.Duration) {
 	c.fakeClock.Sleep(d)
 	c.onSleep()
 }
+
+// A limit met on one agent backend does not hold back another: they answer to
+// different accounts.
+func TestLimitGatesAreSeparatePerBackend(t *testing.T) {
+	var g limitGates
+	until := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	g.of("agent:opencode").raise(until)
+	if got := g.of("agent").get(); !got.IsZero() {
+		t.Errorf("a limit on opencode holds claude until %v", got)
+	}
+	if got := g.of("agent:opencode").get(); !got.Equal(until) {
+		t.Errorf("opencode gate = %v, want %v", got, until)
+	}
+}

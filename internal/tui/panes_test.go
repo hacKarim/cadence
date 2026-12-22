@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -555,5 +556,40 @@ func TestARunThatNeedsYouIsShownAndApprovedWithA(t *testing.T) {
 	other := loadedModel().WithControl(Control{Approve: func(int64) (string, error) { return "", nil }, Reject: func(int64) error { return nil }})
 	if other = act(other, "a"); other.confirm != "" || !strings.Contains(other.View(), "not waiting for approval") {
 		t.Errorf("a on a run that is not blocked:\n%s", other.View())
+	}
+}
+
+func TestActivityReadsAnOpenCodeLog(t *testing.T) {
+	f, err := os.Open("../runner/testdata/fake-opencode.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(f)
+	log := string(b[strings.Index(string(b), `{"type":"step_start"`):])
+	log = log[:strings.LastIndex(log, "JSON")]
+	act := ParseActivity(strings.NewReader(log))
+	if !act.Done || act.Failed || act.Tools != 1 || act.Turns != 2 || act.Session != "ses_1" {
+		t.Fatalf("activity = done %v failed %v tools %d turns %d session %q", act.Done, act.Failed, act.Tools, act.Turns, act.Session)
+	}
+	var tool *Event
+	for i := range act.Events {
+		if act.Events[i].Kind == EventTool {
+			tool = &act.Events[i]
+		}
+	}
+	if tool == nil || tool.Tool != "shell" || tool.Text != "echo tool-check" || !tool.Done || tool.Result != "tool-check" {
+		t.Errorf("tool event = %+v", tool)
+	}
+}
+
+func TestFileCallsReadOpenCodeToolNames(t *testing.T) {
+	act := Activity{Events: []Event{
+		{Kind: EventTool, Tool: "write", Text: toolSummary("write", []byte(`{"content":"long text","filePath":"out/report.md"}`))},
+		{Kind: EventTool, Tool: "read", Text: "notes.md"},
+	}}
+	calls := FileCalls(act)
+	if len(calls) != 2 || calls[0].Path != "out/report.md" || calls[0].Op != "modified" || calls[1].Op != "read" {
+		t.Errorf("calls = %+v", calls)
 	}
 }

@@ -17,8 +17,16 @@ func onTerminal() bool {
 	return false
 }
 
+// resumedByScheduler marks, in its environment, a `cadence run --resume`
+// that the scheduler started. Such a run is the scheduler's to continue again
+// if it stops while waiting a second time.
+const resumedByScheduler = "CADENCE_RESUMED_BY_SCHEDULER"
+
 // runOrigin is where a `cadence run` was started from.
 func runOrigin() string {
+	if os.Getenv(resumedByScheduler) == "1" {
+		return store.OriginDaemonResume
+	}
 	if onTerminal() {
 		return store.OriginTerminal
 	}

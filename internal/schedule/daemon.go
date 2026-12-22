@@ -327,6 +327,12 @@ func (d *Daemon) resumeParked(now time.Time) {
 			mark(time.Time{})
 			continue
 		}
+		// Taken in the database, not in this process: another scheduler may
+		// be looking at the same run in the same second.
+		if ok, err := d.Store.ClaimResume(p.ID, now, 10*time.Minute); err != nil || !ok {
+			mark(now)
+			continue
+		}
 		if err := d.Resume(p.Run); err != nil {
 			d.logf("cadence: could not continue run %d of %s: %v", p.ID, p.Workflow, err)
 			mark(now)

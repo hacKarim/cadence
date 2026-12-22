@@ -135,6 +135,19 @@ func (w *Workflow) validateStep(s *Step, known map[string]bool, add func(step, f
 	case s.Run == "" && s.Agent == nil:
 		add(s.ID, "run", "a step must set either run or agent")
 	}
+	if s.Agent != nil {
+		switch s.Agent.Backend {
+		case "", BackendClaude:
+		case BackendOpenCode:
+			// Left in, the list would be silently ignored and the step would
+			// run with every tool: the opposite of what it asks for.
+			if len(s.Agent.Tools) > 0 {
+				add(s.ID, "agent.tools", "the opencode backend cannot restrict tools from the command line; remove tools, or restrict them in opencode's own configuration")
+			}
+		default:
+			add(s.ID, "agent.backend", fmt.Sprintf("%q is not an agent backend: use claude or opencode", s.Agent.Backend))
+		}
+	}
 	if s.Agent != nil && strings.TrimSpace(s.Agent.Prompt) == "" {
 		add(s.ID, "agent.prompt", "must not be empty")
 	}

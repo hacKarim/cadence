@@ -17,11 +17,14 @@ import (
 // handed to something else, so a live process that started after the lock was
 // taken is a different process, and the holder is gone.
 func processGone(pid int, acquired time.Time) bool {
-	if pid <= 0 || pid == os.Getpid() {
+	if pid <= 0 {
 		// Zero is a lock written before holders were recorded. Nothing can
 		// be said about it, so it is left alone.
 		return false
 	}
+	// This process's own pid is compared like any other: in a container the
+	// scheduler is pid 1 every time it starts, and what its predecessor left
+	// behind carries the same number.
 	if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 		return true
 	}

@@ -230,14 +230,21 @@ func TestAgentPolicyGrantsTheBinaryDirectory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(bin), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	p := policyForBinary(spec.Step{ID: "a", Agent: &spec.AgentSpec{Prompt: "p"}}, bin)
+	p := policyForBinary(spec.Step{ID: "a", Agent: &spec.AgentSpec{Prompt: "p"}}, bin, AgentSupportPaths())
 	var found bool
-	for _, path := range p.ReadWrite {
+	for _, path := range p.ReadOnly {
 		if path == filepath.Dir(bin) {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("agent policy does not grant the binary's own directory: %v", p.ReadWrite)
+		t.Errorf("agent policy does not grant the binary's own directory: %v", p.ReadOnly)
+	}
+	// That directory is usually shared with other programs: a step that could
+	// write there could replace one of them.
+	for _, path := range p.ReadWrite {
+		if path == filepath.Dir(bin) {
+			t.Errorf("the binary's directory is writable to the step: %v", p.ReadWrite)
+		}
 	}
 }

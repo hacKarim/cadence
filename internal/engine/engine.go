@@ -49,7 +49,7 @@ type Engine struct {
 	opt     Options
 	sem     chan struct{}
 	limit   spec.UsageLimitSpec
-	gate    limitGate
+	gates   limitGates
 }
 
 // New builds an engine.
@@ -174,7 +174,7 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 	if e.limit.MaxWait == 0 {
 		e.limit.MaxWait = spec.DefaultLimitMaxWait
 	}
-	e.gate = limitGate{}
+	e.gates.reset()
 
 	g := graph.New(wf.Steps)
 	cancelled := false
@@ -508,15 +508,27 @@ func (e *Engine) runStep(ctx context.Context, wf *spec.Workflow, st *spec.Step, 
 	return state, nil
 }
 
-// AgentHarness names the one agent backend there is. A second backend adds a
-// second name here; shell steps are "shell".
-const AgentHarness = "claude"
+// AgentHarness names the default agent backend; shell steps are "shell".
+const AgentHarness = spec.BackendClaude
 
 func harnessFor(st *spec.Step) string {
 	if st.IsAgent() {
-		return AgentHarness
+		return st.AgentBackend()
 	}
 	return "shell"
+}
+
+// runnerKind is the key a step's runner is registered under: "shell",
+// "agent" for the default backend, "agent:<backend>" for any other.
+func runnerKind(st *spec.Step) string {
+	switch b := st.AgentBackend(); b {
+	case "":
+		return "shell"
+	case spec.BackendClaude:
+		return "agent"
+	default:
+		return "agent:" + b
+	}
 }
 
 func perStepBound(st *spec.Step, global int) int {
@@ -685,10 +697,9 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 	env = append(env, fmt.Sprintf("CADENCE_RUN_ID=%d", rs.run.ID), "CADENCE_WORKFLOW="+rs.run.Workflow)
 
 	req := runner.Request{Step: *st, Jail: j, Env: env, Timeout: st.Timeout, ResumeSession: session}
-	kind := "shell"
+	kind := runnerKind(st)
 	rendered := ""
 	if st.IsAgent() {
-		kind = "agent"
 		if req.Prompt, err = template.Render(st.Agent.Prompt, sc); err != nil {
 			return fail(fmt.Sprintf("render prompt: %v", err))
 		}
@@ -703,7 +714,7 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 	item.Harness = harnessFor(st)
 	rn, ok := e.runners[kind]
 	if !ok {
-		return nil, fmt.Errorf("no runner registered for %q steps", kind)
+		return fail(fmt.Sprintf("no runner for %q steps: this build of cadence cannot run that agent backend", kind))
 	}
 
 	digest, err := stagedDigest(j.Work)
@@ -832,7 +843,7 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 			// only to be refused would spend a call to learn nothing.
 			// An instant this item has already waited for is not waited for
 			// twice.
-			if until := e.gate.get(); until.After(e.opt.Clock.Now()) && until.After(parkedUntil) {
+			if until := e.gates.of(runnerKind(st)).get(); until.After(e.opt.Clock.Now()) && until.After(parkedUntil) {
 				_ = e.store.MarkParked(item.ID, req.ResumeSession, until)
 				e.park(ctx, st.ID, item, until, "usage limit reached by another step")
 				if ctx.Err() == nil {
@@ -859,7 +870,7 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 			}
 			waited += until.Sub(e.opt.Clock.Now())
 			limitWaits++
-			e.gate.raise(until)
+			e.gates.of(runnerKind(st)).raise(until)
 			// Written down before the wait, with the session to continue: if
 			// this process does not live to see the reset, the run can still
 			// be picked up where it stopped.

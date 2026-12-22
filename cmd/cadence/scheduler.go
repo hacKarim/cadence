@@ -88,6 +88,7 @@ func resumeDetached(run store.Run) error {
 	fmt.Fprintf(logFile, "\n== %s continuing run %d of %s\n", time.Now().Format("2006-01-02 15:04:05"), run.ID, run.Workflow)
 	cmd := exec.Command(exe, "run", "--resume", fmt.Sprint(run.ID), run.WorkflowPath)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
+	cmd.Env = append(os.Environ(), resumedByScheduler+"=1")
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return err

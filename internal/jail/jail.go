@@ -50,7 +50,7 @@ var envAllowlist = []string{"PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "
 // agentEnvPrefixes are the variables the claude CLI needs to authenticate.
 // They reach agent steps only: a shell step has no use for them, and every
 // step has a network.
-var agentEnvPrefixes = []string{"ANTHROPIC_", "CLAUDE_"}
+var agentEnvPrefixes = []string{"ANTHROPIC_", "CLAUDE_", "OPENCODE_"}
 
 // Create builds the tree for one item of one step under a run directory.
 func Create(runDir, stepID string, itemIndex int) (*Jail, error) {

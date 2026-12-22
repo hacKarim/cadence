@@ -48,6 +48,12 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			_ = ctxBin.Process.Kill()
 		}
 	}
+	// The second backend is optional: only steps that ask for it need it.
+	if p, err := exec.LookPath(opencodeBin()); err != nil {
+		fmt.Fprintln(stdout, "opencode CLI:    not found. Only steps with backend: opencode need it.")
+	} else {
+		fmt.Fprintf(stdout, "opencode CLI:    %s\n", p)
+	}
 	return 0
 }
 

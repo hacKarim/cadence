@@ -103,6 +103,7 @@ type Defaults struct {
 	Backoff *Backoff
 	Workdir string
 	Model   string
+	Backend string
 }
 
 // NotifySpec describes where run outcomes are posted.
@@ -120,7 +121,10 @@ type Extract struct {
 
 // AgentSpec describes an agent step's invocation of the claude CLI.
 type AgentSpec struct {
-	Prompt              string
+	Prompt string
+	// Backend is the agent CLI that runs the step: BackendClaude (the
+	// default, also when empty) or BackendOpenCode.
+	Backend             string
 	Model               string
 	Tools               []string
 	Extract             *Extract
@@ -185,6 +189,23 @@ type Step struct {
 	// Resources names things only one step at a time may use, across every
 	// workflow on the machine: a GPU, a device, an account.
 	Resources []string
+}
+
+// The agent backends.
+const (
+	BackendClaude   = "claude"
+	BackendOpenCode = "opencode"
+)
+
+// AgentBackend is the backend an agent step runs on, "" for a shell step.
+func (s *Step) AgentBackend() string {
+	if s.Agent == nil {
+		return ""
+	}
+	if s.Agent.Backend == "" {
+		return BackendClaude
+	}
+	return s.Agent.Backend
 }
 
 // IsAgent reports whether this step invokes an agent rather than a shell command.

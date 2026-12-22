@@ -302,7 +302,7 @@ const maxSpark = 60
 // BuildWorkflows joins the workflow files with the run history. A workflow
 // with runs but no file is still listed: it ran, so its history matters.
 // Scheduled workflows come first, soonest next run on top.
-func BuildWorkflows(defs []Definition, runs []store.Run, sums map[int64]store.RunSummary, now time.Time) []Workflow {
+func BuildWorkflows(defs []Definition, runs []store.Run, sums map[int64]store.RunSummary, notes map[int64]store.RunNote, now time.Time) []Workflow {
 	byName := map[string]*Workflow{}
 	var order []string
 	for _, d := range defs {
@@ -333,6 +333,11 @@ func BuildWorkflows(defs []Definition, runs []store.Run, sums map[int64]store.Ru
 		}
 		if r.State == store.StateSkipped {
 			continue // a skipped trigger is not a run of the workflow
+		}
+		// A run that stopped while parked on a usage limit, and that the
+		// scheduler will continue, is waiting: it did not fail.
+		if notes[r.ID].ContinuesAt != nil {
+			r.State, r.Error = store.StateWaiting, ""
 		}
 		w.Runs++
 		w.History = append(w.History, r)

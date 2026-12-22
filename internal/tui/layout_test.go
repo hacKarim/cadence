@@ -53,7 +53,7 @@ func testScreen(w, h int) Screen {
 	return Screen{
 		Width: w, Height: h, Rows: BuildRows(runs, sums, FilterAll, GroupNone, "", screenNow), Summaries: sums,
 		Tree: t, Output: out, Totals: Sum(runs, sums),
-		Workflows: BuildWorkflows(nil, runs, sums, screenNow),
+		Workflows: BuildWorkflows(nil, runs, sums, nil, screenNow),
 		Backend:   sandbox.BackendSeatbelt, Enforced: true, Now: screenNow,
 	}
 }
@@ -250,7 +250,7 @@ steps:
 	runs, sums := someRuns(30)
 	s := testScreen(140, 44)
 	s.View = ViewWorkflows
-	s.Workflows = BuildWorkflows(LoadDefinitions(dir), runs, sums, screenNow)
+	s.Workflows = BuildWorkflows(LoadDefinitions(dir), runs, sums, nil, screenNow)
 	if s.Workflows[0].Name != "nightly" {
 		t.Fatalf("first workflow = %q, want the scheduled one on top", s.Workflows[0].Name)
 	}
@@ -649,5 +649,15 @@ func TestLayoutPlacesTheStepsUnderEveryHeaderLine(t *testing.T) {
 	rows := strings.Split(Render(s), "\n")
 	if first := s.Tree.Steps[0].StepID; !strings.Contains(rows[g.StepRowY], first) {
 		t.Errorf("row %d, where a click selects the first step, shows %q, not step %q", g.StepRowY, rows[g.StepRowY], first)
+	}
+}
+
+func TestWorkflowsCountARunToBeContinuedAsWaiting(t *testing.T) {
+	end := screenNow
+	runs := []store.Run{{ID: 4, Workflow: "audit", State: store.StateFailed, Error: "interrupted", StartedAt: screenNow.Add(-time.Minute), EndedAt: &end}}
+	at := screenNow.Add(time.Hour)
+	ws := BuildWorkflows(nil, runs, nil, map[int64]store.RunNote{4: {ContinuesAt: &at}}, screenNow)
+	if len(ws) != 1 || ws[0].Failed != 0 || ws[0].Active != 1 || ws[0].LastError != "" {
+		t.Errorf("workflow = %+v; want no failure and one run in progress", ws)
 	}
 }

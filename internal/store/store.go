@@ -561,6 +561,9 @@ const (
 	// OriginDaemonBackground is the scheduler started detached, with no
 	// terminal and no service manager: whoever started it can stop it.
 	OriginDaemonBackground = "daemon-background"
+	// OriginDaemonResume is a run the scheduler started to continue one that
+	// stopped while waiting for a usage limit.
+	OriginDaemonResume = "daemon-resume"
 )
 
 // Daemon is a scheduler process that announced itself.
@@ -725,6 +728,19 @@ func (s *Store) Reject(runID int64) error {
 func (s *Store) MarkParked(itemID int64, session string, until time.Time) error {
 	_, err := s.db.Exec(`UPDATE step_items SET session_id=?, parked_until=? WHERE id=?`, session, until, itemID)
 	return err
+}
+
+// ClaimResume takes the right to continue a run, and reports whether it was
+// taken. A claim older than stale is one whose continuation never appeared,
+// and may be taken again.
+func (s *Store) ClaimResume(runID int64, now time.Time, stale time.Duration) (bool, error) {
+	res, err := s.db.Exec(`UPDATE runs SET resume_claimed_at=? WHERE id=? AND (resume_claimed_at IS NULL OR resume_claimed_at < ?)`,
+		now.UTC(), runID, now.Add(-stale).UTC())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // ClearParked records that an item's wait is over.

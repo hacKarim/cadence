@@ -114,6 +114,10 @@ var migrations = []string{
 	// when the limit resets, so the wait survives the process that began it.
 	`ALTER TABLE step_items ADD COLUMN session_id TEXT NOT NULL DEFAULT '';
 	 ALTER TABLE step_items ADD COLUMN parked_until TIMESTAMP;`,
+
+	// When a scheduler last set out to continue this run, so that two
+	// schedulers do not both do it.
+	`ALTER TABLE runs ADD COLUMN resume_claimed_at TIMESTAMP;`,
 }
 
 func migrationCount() int { return len(migrations) }

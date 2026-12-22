@@ -29,17 +29,18 @@ func FileCalls(act Activity) []FileCall {
 			continue
 		}
 		op := ""
-		switch ev.Tool {
-		case "Read":
+		// opencode names the same tools in lower case.
+		switch tool := strings.ToLower(ev.Tool); tool {
+		case "read":
 			op = "read"
-		case "Write":
+		case "write":
 			op = "modified"
 			if strings.Contains(strings.ToLower(ev.Result), "created") {
 				op = "created"
 			}
-		case "Edit", "MultiEdit", "NotebookEdit":
+		case "edit", "multiedit", "notebookedit", "patch":
 			op = "modified"
-		case "Glob", "Grep":
+		case "glob", "grep", "list":
 			op = "searched"
 		default:
 			continue
@@ -197,7 +198,7 @@ func FileLines(st store.StepRun, def *DefinitionStep, acts Activities, width int
 			if total := len(c.Created) + len(c.Modified) + len(c.Deleted) + len(c.Staged); total == 0 {
 				out = append(out, styleDim.Render("  The folder was empty and the step left it empty."))
 			} else if shown >= maxFilesShown {
-				out = append(out, styleDim.Render(fmt.Sprintf("  … and more; the folder has them all")))
+				out = append(out, styleDim.Render("  … and more; the folder has them all"))
 			}
 		}
 

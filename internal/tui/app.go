@@ -208,7 +208,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) rebuild() {
 	now := time.Now()
 	m.rows = BuildRows(m.runs, m.sums, m.filter, m.group, m.search, now)
-	m.flows = BuildWorkflows(m.defs, m.runs, m.sums, now)
+	m.flows = BuildWorkflows(m.defs, m.runs, m.sums, m.notes, now)
 
 	first, found := -1, -1
 	for i, r := range m.rows {

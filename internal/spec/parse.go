@@ -81,7 +81,13 @@ func (w *Workflow) applyDefaults() {
 		if s.Workdir == "" {
 			s.Workdir = w.Defaults.Workdir
 		}
-		if s.Agent != nil && s.Agent.Model == "" {
+		if s.Agent != nil && s.Agent.Backend == "" {
+			s.Agent.Backend = w.Defaults.Backend
+		}
+		// A model name belongs to one backend. The default model reaches
+		// only the steps that run on the default backend: handed to another
+		// one it would be a name that backend does not know.
+		if s.Agent != nil && s.Agent.Model == "" && s.AgentBackend() == defaultBackend(w.Defaults.Backend) {
 			s.Agent.Model = w.Defaults.Model
 		}
 	}
@@ -276,6 +282,7 @@ func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 		Backoff *Backoff `yaml:"backoff"`
 		Workdir string   `yaml:"workdir"`
 		Model   string   `yaml:"model"`
+		Backend string   `yaml:"backend"`
 	}
 	if err := n.Decode(&raw); err != nil {
 		return err
@@ -284,7 +291,7 @@ func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	d.Timeout, d.Retries, d.Backoff, d.Workdir, d.Model = t, raw.Retries, raw.Backoff, raw.Workdir, raw.Model
+	d.Timeout, d.Retries, d.Backoff, d.Workdir, d.Model, d.Backend = t, raw.Retries, raw.Backoff, raw.Workdir, raw.Model, raw.Backend
 	return nil
 }
 
@@ -354,6 +361,7 @@ func (a *AgentSpec) UnmarshalYAML(n *yaml.Node) error {
 	var raw struct {
 		Prompt              string   `yaml:"prompt"`
 		Model               string   `yaml:"model"`
+		Backend             string   `yaml:"backend"`
 		Tools               []string `yaml:"tools"`
 		Extract             *Extract `yaml:"extract"`
 		ElevatedPermissions bool     `yaml:"elevated_permissions"`
@@ -362,6 +370,7 @@ func (a *AgentSpec) UnmarshalYAML(n *yaml.Node) error {
 		return err
 	}
 	a.Prompt, a.Model, a.Tools, a.Extract, a.ElevatedPermissions = raw.Prompt, raw.Model, raw.Tools, raw.Extract, raw.ElevatedPermissions
+	a.Backend = raw.Backend
 	return nil
 }
 
@@ -403,4 +412,11 @@ func (ns *NotifySpec) UnmarshalYAML(n *yaml.Node) error {
 	}
 	ns.On, ns.Slack, ns.Discord = raw.On, raw.Slack, raw.Discord
 	return nil
+}
+
+func defaultBackend(b string) string {
+	if b == "" {
+		return BackendClaude
+	}
+	return b
 }

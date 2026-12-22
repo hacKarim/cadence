@@ -410,6 +410,8 @@ func originLabel(r store.Run) string {
 		return "daemon as a service"
 	case store.OriginDaemonBackground:
 		return "daemon in the background"
+	case store.OriginDaemonResume:
+		return "daemon, continuing a run"
 	}
 	// Recorded before origins were: the trigger is all there is to go on.
 	if r.Trigger == "schedule" {

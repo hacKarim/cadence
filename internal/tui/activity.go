@@ -76,13 +76,13 @@ type Activity struct {
 
 // actMsg is one message of the CLI's stream, with only the fields read here.
 type actMsg struct {
-	Type      string  `json:"type"`
-	Subtype   string  `json:"subtype"`
-	Parent    *string `json:"parent_tool_use_id"`
-	Timestamp string  `json:"timestamp"`
-	WrittenAt string  `json:"written_at"`
-	Model     string  `json:"model"`
-	Session   string  `json:"session_id"`
+	Type      string          `json:"type"`
+	Subtype   string          `json:"subtype"`
+	Parent    *string         `json:"parent_tool_use_id"`
+	Timestamp json.RawMessage `json:"timestamp"` // a time as text (claude) or milliseconds (opencode)
+	WrittenAt string          `json:"written_at"`
+	Model     string          `json:"model"`
+	Session   string          `json:"session_id"`
 	Message   struct {
 		Content json.RawMessage `json:"content"`
 	} `json:"message"`
@@ -112,6 +112,30 @@ type actMsg struct {
 		ResetsAt int64  `json:"resetsAt"`
 		Type     string `json:"rateLimitType"`
 	} `json:"rate_limit_info"`
+
+	// The opencode backend's events: one part of a message each.
+	OCSession string `json:"sessionID"`
+	Part      struct {
+		ID     string  `json:"id"`
+		Type   string  `json:"type"`
+		Text   string  `json:"text"`
+		Tool   string  `json:"tool"`
+		Reason string  `json:"reason"`
+		Cost   float64 `json:"cost"`
+		State  struct {
+			Status string          `json:"status"`
+			Input  json.RawMessage `json:"input"`
+			Output string          `json:"output"`
+			Time   struct {
+				Start int64 `json:"start"`
+				End   int64 `json:"end"`
+			} `json:"time"`
+		} `json:"state"`
+	} `json:"part"`
+	OCError struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 type actBlock struct {
@@ -144,7 +168,14 @@ func resultText(raw json.RawMessage) string {
 }
 
 func (m actMsg) at() time.Time {
-	for _, s := range []string{m.Timestamp, m.WrittenAt} {
+	var stamp string
+	if json.Unmarshal(m.Timestamp, &stamp) != nil {
+		var ms int64
+		if json.Unmarshal(m.Timestamp, &ms) == nil && ms > 0 {
+			return time.UnixMilli(ms)
+		}
+	}
+	for _, s := range []string{stamp, m.WrittenAt} {
 		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 			return t
 		}
@@ -264,6 +295,36 @@ func ParseActivity(r io.Reader) Activity {
 					}
 				}
 			}
+		// The opencode backend. It has no closing message: a step that ended
+		// for any reason but more tool calls was the last one.
+		case "text":
+			act.Session = m.OCSession
+			if strings.TrimSpace(m.Part.Text) != "" {
+				act.Events = append(act.Events, Event{Kind: EventText, At: at, Text: oneLine(m.Part.Text)})
+			}
+		case "tool_use":
+			act.Session = m.OCSession
+			ev := Event{Kind: EventTool, At: at, ID: m.Part.ID, Tool: m.Part.Tool, Text: toolSummary(m.Part.Tool, m.Part.State.Input)}
+			if s := m.Part.State; s.Status == "completed" || s.Status == "error" {
+				ev.Done, ev.Failed, ev.Result = true, s.Status == "error", oneLine(s.Output)
+				if s.Time.Start > 0 && s.Time.End > 0 {
+					ev.At, ev.End = time.UnixMilli(s.Time.Start), time.UnixMilli(s.Time.End)
+				}
+			}
+			act.Tools++
+			act.Events = append(act.Events, ev)
+		case "step_finish":
+			act.Session = m.OCSession
+			act.Turns++
+			act.CostUSD += m.Part.Cost
+			if m.Part.Reason != "tool-calls" {
+				act.Done = true
+				act.Events = append(act.Events, Event{Kind: EventResult, At: at})
+			}
+		case "error":
+			act.Done, act.Failed = true, true
+			act.Events = append(act.Events, Event{Kind: EventText, At: at, Text: oneLine(m.OCError.Type + ": " + m.OCError.Message)},
+				Event{Kind: EventResult, At: at, Failed: true})
 		case "rate_limit_event":
 			if m.RateLimit != nil && m.RateLimit.Status != "" && m.RateLimit.Status != "allowed" {
 				text := strings.ReplaceAll(m.RateLimit.Type, "_", " ") + " limit " + strings.ReplaceAll(m.RateLimit.Status, "_", " ")
@@ -300,7 +361,7 @@ func toolSummary(name string, input json.RawMessage) string {
 	if json.Unmarshal(input, &in) != nil {
 		return ""
 	}
-	for _, k := range []string{"command", "file_path", "pattern", "url", "query", "description", "prompt", "skill", "path"} {
+	for _, k := range []string{"command", "file_path", "filePath", "pattern", "url", "query", "description", "prompt", "skill", "path"} {
 		if v, ok := in[k].(string); ok && v != "" {
 			return oneLine(v)
 		}

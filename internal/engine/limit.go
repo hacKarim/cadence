@@ -22,9 +22,9 @@ const (
 	maxLimitWaits = 8
 )
 
-// limitGate is the run-wide record of a usage limit. A limit belongs to the
-// account, not to the step that met it, so one item finding it holds back
-// every other agent item until the reset.
+// limitGate is the run-wide record of a usage limit on one agent backend. A
+// limit belongs to the account, not to the step that met it, so one item
+// finding it holds back every other item of that backend until the reset.
 type limitGate struct {
 	mu    sync.Mutex
 	until time.Time
@@ -42,6 +42,31 @@ func (g *limitGate) raise(t time.Time) {
 	if t.After(g.until) {
 		g.until = t
 	}
+}
+
+// limitGates keeps one gate per agent backend. Backends answer to different
+// accounts and providers, so a limit met on one says nothing about another.
+type limitGates struct {
+	mu sync.Mutex
+	m  map[string]*limitGate
+}
+
+func (g *limitGates) reset() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.m = map[string]*limitGate{}
+}
+
+func (g *limitGates) of(backend string) *limitGate {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.m == nil {
+		g.m = map[string]*limitGate{}
+	}
+	if g.m[backend] == nil {
+		g.m[backend] = &limitGate{}
+	}
+	return g.m[backend]
 }
 
 // limitDeadline decides when to try again after a usage limit. A non-empty

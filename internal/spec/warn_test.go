@@ -64,3 +64,35 @@ func TestAResourceListedTwiceIsRefused(t *testing.T) {
 		t.Errorf("Validate = %v, want the repeated resource refused", err)
 	}
 }
+
+func TestAgentBackendIsValidated(t *testing.T) {
+	for body, want := range map[string]string{
+		"name: w\ndefaults: { backend: opencode }\nsteps:\n  - id: a\n    agent: { prompt: hi }\n":                                 "",
+		"name: w\nsteps:\n  - id: a\n    agent: { prompt: hi, backend: codex }\n":                                                  `"codex" is not an agent backend`,
+		"name: w\nsteps:\n  - id: a\n    agent: { prompt: hi, backend: opencode, tools: [Read] }\n":                                "cannot restrict tools",
+		"name: w\ndefaults: { backend: opencode }\nsteps:\n  - id: a\n    agent: { prompt: hi, backend: claude, tools: [Read] }\n": "",
+	} {
+		wf, err := Parse([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = wf.Validate()
+		if want == "" && err != nil {
+			t.Errorf("%q: %v", body, err)
+		}
+		if want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%q: Validate = %v, want %q", body, err, want)
+		}
+	}
+	wf, _ := Parse([]byte("name: w\ndefaults: { backend: opencode }\nsteps:\n  - id: a\n    agent: { prompt: hi }\n  - id: b\n    run: echo\n"))
+	if got := wf.Steps[0].AgentBackend(); got != BackendOpenCode {
+		t.Errorf("the default backend did not reach the step: %q", got)
+	}
+	wf2, _ := Parse([]byte("name: w\ndefaults: { model: haiku }\nsteps:\n  - id: a\n    agent: { prompt: hi }\n  - id: b\n    agent: { prompt: hi, backend: opencode }\n"))
+	if wf2.Steps[0].Agent.Model != "haiku" || wf2.Steps[1].Agent.Model != "" {
+		t.Errorf("default model: claude step %q, opencode step %q; want it on the default backend only", wf2.Steps[0].Agent.Model, wf2.Steps[1].Agent.Model)
+	}
+	if got := wf.Steps[1].AgentBackend(); got != "" {
+		t.Errorf("a shell step has backend %q", got)
+	}
+}

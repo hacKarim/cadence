@@ -665,8 +665,8 @@ func stepColumns(cw int) columns {
 	if rest >= 8 {
 		c.cost, rest = true, rest-8
 	}
-	if rest >= 7 {
-		c.kind, rest = true, rest-7
+	if rest >= 9 {
+		c.kind, rest = true, rest-9
 	}
 	if rest >= 8 {
 		c.tokens, rest = true, rest-8
@@ -685,7 +685,7 @@ func stepHeader(c columns) string {
 	// The heading itself occupies the first cells of the line; pad from there.
 	h := strings.Repeat(" ", 4+c.name+1-len("STEPS")) + fmt.Sprintf("%-10s ", "state")
 	if c.kind {
-		h += fmt.Sprintf("%-6s ", "kind")
+		h += fmt.Sprintf("%-8s ", "kind")
 	}
 	h += fmt.Sprintf("%-8s %-7s ", "items", "time")
 	if c.tokens {
@@ -768,7 +768,7 @@ func stepRow(st store.StepRun, selected, focused bool, c columns, width int, lon
 		if kind != "shell" && kind != "" {
 			ks = styleHarness
 		}
-		cells = append(cells, cell{fmt.Sprintf("%-6s ", truncate(kind, 6)), ks})
+		cells = append(cells, cell{fmt.Sprintf("%-8s ", truncate(kind, 8)), ks})
 	}
 	cells = append(cells, cell{fmt.Sprintf("%-8s ", truncate(items, 8)), styleDim}, cell{fmt.Sprintf("%-7s ", dur), plain})
 	if c.tokens {

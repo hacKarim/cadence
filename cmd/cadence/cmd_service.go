@@ -36,7 +36,7 @@ func (s serviceSpec) args() []string {
 // CLI today is written down, along with cadence's own overrides.
 func serviceEnv() map[string]string {
 	env := map[string]string{}
-	for _, k := range []string{"PATH", "CADENCE_DATA", "CADENCE_CLAUDE_BIN"} {
+	for _, k := range []string{"PATH", "CADENCE_DATA", "CADENCE_CLAUDE_BIN", "CADENCE_OPENCODE_BIN"} {
 		if v := os.Getenv(k); v != "" {
 			env[k] = v
 		}
@@ -230,7 +230,11 @@ func cmdDaemonInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "# %s\n%s", path, body)
 		return 0
 	}
-	if strings.HasPrefix(exe, os.TempDir()) {
+	tmp := os.TempDir()
+	if real, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = real
+	}
+	if strings.HasPrefix(exe, tmp) || strings.HasPrefix(exe, os.TempDir()) {
 		fmt.Fprintf(stderr, "cadence: this binary lives in a temporary directory (%s); install cadence somewhere permanent first, or the service will stop working when it is cleaned up\n", exe)
 		return 1
 	}
