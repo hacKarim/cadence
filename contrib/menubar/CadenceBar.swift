@@ -161,6 +161,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         item.menu = menu
+        handleSignals()
         // Runs blocked before the app started are already known: notify only for new ones.
         let first = parseRuns(cadence(["runs"]).output)
         notified = Set(first.filter { $0.status == "blocked" }.map(\.id))
@@ -173,6 +174,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) { stopDaemon() }
+
+    /// `kill`, logout and launchd send SIGTERM, which skips applicationWillTerminate: stop the daemon there too,
+    /// or it would be left running without the app.
+    var signalSources: [DispatchSourceSignal] = []
+    func handleSignals() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                self?.stopDaemon()
+                exit(0)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
 
     // MARK: daemon
 
