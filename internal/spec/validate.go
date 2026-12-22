@@ -3,6 +3,7 @@ package spec
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -103,11 +104,49 @@ func (w *Workflow) Validate() error {
 }
 
 func (w *Workflow) validateStep(s *Step, known map[string]bool, add func(step, field, msg string)) {
+	for i, r := range s.Resources {
+		if slices.Contains(s.Resources[:i], r) {
+			add(s.ID, "resources", fmt.Sprintf("%q is listed twice", r))
+		}
+		if !resourceNameRe.MatchString(r) {
+			add(s.ID, "resources", fmt.Sprintf("%q is not a resource name: use lower-case letters, digits, - and _", r))
+		}
+	}
+	if s.NoSandbox && w.RequireSandbox {
+		add(s.ID, "sandbox", "the workflow sets require_sandbox: true, so no step of it may turn the sandbox off")
+	}
+	if s.ApprovalTimeout != 0 && !s.NeedsApproval {
+		add(s.ID, "approval_timeout", "only applies to a step with approval")
+	}
+	if s.ApprovalTimeout < 0 {
+		add(s.ID, "approval_timeout", "must not be negative")
+	}
+	if s.Cwd != "" {
+		switch {
+		case !s.NoSandbox:
+			add(s.ID, "cwd", "a step runs in its own private folder; cwd is only for a step with sandbox: false")
+		case !strings.HasPrefix(s.Cwd, "/") && !strings.HasPrefix(s.Cwd, "~/"):
+			add(s.ID, "cwd", "must be an absolute path, or start with ~/")
+		}
+	}
 	switch {
 	case s.Run != "" && s.Agent != nil:
 		add(s.ID, "run", "a step sets either run or agent, never both")
 	case s.Run == "" && s.Agent == nil:
 		add(s.ID, "run", "a step must set either run or agent")
+	}
+	if s.Agent != nil {
+		switch s.Agent.Backend {
+		case "", BackendClaude:
+		case BackendOpenCode:
+			// Left in, the list would be silently ignored and the step would
+			// run with every tool: the opposite of what it asks for.
+			if len(s.Agent.Tools) > 0 {
+				add(s.ID, "agent.tools", "the opencode backend cannot restrict tools from the command line; remove tools, or restrict them in opencode's own configuration")
+			}
+		default:
+			add(s.ID, "agent.backend", fmt.Sprintf("%q is not an agent backend: use claude or opencode", s.Agent.Backend))
+		}
 	}
 	if s.Agent != nil && strings.TrimSpace(s.Agent.Prompt) == "" {
 		add(s.ID, "agent.prompt", "must not be empty")
@@ -227,3 +266,7 @@ func findCycle(steps []Step) []string {
 	}
 	return nil
 }
+
+// resourceNameRe is the shape of a resource name. It is deliberately narrow:
+// two workflows must spell the same resource the same way to share it.
+var resourceNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)

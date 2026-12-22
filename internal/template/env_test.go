@@ -1,6 +1,7 @@
 package template
 
 import (
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -204,5 +205,40 @@ func TestRenderJSONDoesNotWrapAPipelineEndingInAnotherHelper(t *testing.T) {
 	}
 	if arr, ok := v.([]any); !ok || len(arr) != 2 {
 		t.Errorf("got %#v, want a two-element array", v)
+	}
+}
+
+// Text from outside the workflow must reach a shell command as one literal
+// word, whatever it contains.
+func TestShQuotesAValueSoTheShellCannotRunIt(t *testing.T) {
+	hostile := []string{
+		`hi"; touch PWNED; echo "`,
+		"it's $(touch PWNED) `touch PWNED`",
+		"two\nlines && touch PWNED",
+		"",
+		"-n plain",
+	}
+	for _, text := range hostile {
+		sc := Scope{Steps: map[string]StepView{"a": {Result: text}}}
+		script, err := Render("printf %s {{ sh .steps.a.result }}", sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Dir = dir
+		out, err := cmd.Output()
+		if err != nil {
+			t.Errorf("%q: the command failed: %v\n%s", text, err, script)
+		}
+		if string(out) != text {
+			t.Errorf("%q came through the shell as %q", text, out)
+		}
+		if m, _ := filepath.Glob(filepath.Join(dir, "*")); len(m) != 0 {
+			t.Errorf("%q ran as a command: it created %v", text, m)
+		}
+	}
+	if got := ShellQuote(42); got != "'42'" {
+		t.Errorf("ShellQuote(42) = %s", got)
 	}
 }

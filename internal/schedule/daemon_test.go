@@ -2,8 +2,11 @@ package schedule
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -323,4 +326,199 @@ func TestTickDoesNotStackLaunchesOfTheSameWorkflow(t *testing.T) {
 	}
 	close(ex.hold)
 	d.Wait()
+}
+
+// parkedRun records a run that died while it waited for a usage limit.
+func parkedRun(t *testing.T, st *store.Store, path string, until time.Time) store.Run {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	started := until.Add(-3 * time.Hour)
+	r := &store.Run{Workflow: "w", WorkflowHash: hex.EncodeToString(sum[:]), WorkflowPath: path,
+		State: store.StateFailed, Error: store.InterruptedNote, StartedAt: started}
+	if err := st.CreateRun(r); err != nil {
+		t.Fatal(err)
+	}
+	sr := &store.StepRun{RunID: r.ID, StepID: "a", State: store.StateCancelled}
+	if err := st.CreateStepRun(sr); err != nil {
+		t.Fatal(err)
+	}
+	it := &store.StepItem{StepRunID: sr.ID, State: store.StateCancelled}
+	if err := st.CreateItem(it); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkParked(it.ID, "sess", until); err != nil {
+		t.Fatal(err)
+	}
+	return *r
+}
+
+// A run that stopped while waiting for a usage limit is continued by the
+// scheduler once the limit has reset: not before, and not twice.
+func TestDaemonContinuesARunParkedForALimit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	run := parkedRun(t, st, path, reset)
+
+	now := reset.Add(-time.Minute)
+	var resumed []int64
+	d := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:    func() time.Time { return now },
+		Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+
+	d.Tick(context.Background())
+	if len(resumed) != 0 {
+		t.Fatalf("continued %v before the limit reset", resumed)
+	}
+	now = reset.Add(time.Minute)
+	d.Tick(context.Background())
+	d.Tick(context.Background())
+	if len(resumed) != 1 || resumed[0] != run.ID {
+		t.Fatalf("continued %v, want run %d exactly once", resumed, run.ID)
+	}
+	// Once a run has continued it, it is no longer waiting, whoever asks.
+	from := run.ID
+	st.CreateRun(&store.Run{Workflow: "w", State: store.StateRunning, ResumedFrom: &from, StartedAt: now})
+	now = now.Add(time.Hour)
+	d.Tick(context.Background())
+	if len(resumed) != 1 {
+		t.Errorf("continued it again after another run had: %v", resumed)
+	}
+}
+
+// What would run must be what stopped: a changed workflow is not continued.
+func TestDaemonDoesNotContinueAParkedRunOfAChangedWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	parkedRun(t, st, path, reset)
+	os.WriteFile(path, []byte(simpleWF+"\n# edited\n"), 0o600)
+
+	var resumed []int64
+	var log strings.Builder
+	d := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()}, Log: &log,
+		Now:    func() time.Time { return reset.Add(time.Minute) },
+		Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+	d.Tick(context.Background())
+	d.Tick(context.Background())
+	if len(resumed) != 0 {
+		t.Errorf("continued %v although the workflow changed", resumed)
+	}
+	if n := strings.Count(log.String(), "workflow changed"); n != 1 {
+		t.Errorf("said so %d times, want once:\n%s", n, log.String())
+	}
+}
+
+// A run forgotten for longer than a week is left to a person.
+func TestDaemonLeavesALongForgottenParkedRunAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	parkedRun(t, st, path, reset)
+	var resumed []int64
+	d := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:    func() time.Time { return reset.Add(8 * 24 * time.Hour) },
+		Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+	d.Tick(context.Background())
+	if len(resumed) != 0 {
+		t.Errorf("continued %v after eight days", resumed)
+	}
+}
+
+// Two schedulers that see the same run in the same tick continue it once.
+func TestTwoDaemonsContinueAParkedRunOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	parkedRun(t, st, path, reset)
+	now := reset.Add(time.Minute)
+	var resumed []int64
+	mk := func() *Daemon {
+		return &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+			Now:    func() time.Time { return now },
+			Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+	}
+	a, b := mk(), mk()
+	a.Tick(context.Background())
+	b.Tick(context.Background())
+	if len(resumed) != 1 {
+		t.Fatalf("continued %d times, want once", len(resumed))
+	}
+	// A continuation that never appeared as a run is tried again later.
+	now = now.Add(11 * time.Minute)
+	b.Tick(context.Background())
+	if len(resumed) != 2 {
+		t.Errorf("a lost continuation was not tried again: %v", resumed)
+	}
+}
+
+// A continuation the scheduler started, stopped by a signal while it waited
+// again, is the scheduler's to continue again.
+func TestParkedRunsIncludeAStoppedContinuation(t *testing.T) {
+	st := openStore(t)
+	until := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	for _, origin := range []string{store.OriginDaemonResume, store.OriginBackground} {
+		r := &store.Run{Workflow: "w", State: store.StateCancelled, Origin: origin, StartedAt: until.Add(-time.Hour)}
+		if err := st.CreateRun(r); err != nil {
+			t.Fatal(err)
+		}
+		sr := &store.StepRun{RunID: r.ID, StepID: "a", State: store.StateCancelled}
+		st.CreateStepRun(sr)
+		it := &store.StepItem{StepRunID: sr.ID, State: store.StateCancelled}
+		st.CreateItem(it)
+		st.MarkParked(it.ID, "sess", until)
+	}
+	got, err := st.ParkedRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Origin != store.OriginDaemonResume {
+		t.Errorf("parked runs = %+v; want only the scheduler's own continuation", got)
+	}
+}
+
+// A continuation still waiting to start (queued behind the workflow's lock)
+// is not started a second time, however long it waits.
+func TestDaemonDoesNotStartASecondContinuationWhileOneIsRunning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "manual.yaml")
+	os.WriteFile(path, []byte(simpleWF), 0o600)
+	st := openStore(t)
+	reset := time.Date(2026, 3, 4, 14, 0, 0, 0, time.UTC)
+	parkedRun(t, st, path, reset)
+	now := reset.Add(time.Minute)
+	alive := false
+	var resumed []int64
+	d := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:      func() time.Time { return now },
+		Resume:   func(r store.Run) error { resumed = append(resumed, r.ID); alive = true; return nil },
+		Resuming: func(int64) bool { return alive }}
+	d.Tick(context.Background())
+	for i := 0; i < 5; i++ {
+		now = now.Add(11 * time.Minute)
+		d.Tick(context.Background())
+	}
+	if len(resumed) != 1 {
+		t.Fatalf("started %d continuations while the first was still running", len(resumed))
+	}
+	// Another scheduler does not take the claim for abandoned either.
+	other := &Daemon{Dir: dir, Store: st, Launcher: &Launcher{Store: st, Exec: newFakeExec()},
+		Now:    func() time.Time { return now },
+		Resume: func(r store.Run) error { resumed = append(resumed, r.ID); return nil }}
+	other.Tick(context.Background())
+	if len(resumed) != 1 {
+		t.Errorf("a second scheduler started another continuation: %v", resumed)
+	}
 }

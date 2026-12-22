@@ -60,6 +60,9 @@ func seatbeltProfileWithPolicy(j *jailRef, pol Policy) string {
 	for _, p := range readOnlySystemPaths {
 		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", p)
 	}
+	for _, p := range pol.ReadOnly {
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", resolve(p))
+	}
 	for _, p := range append([]string{j.Work, j.Out}, pol.ReadWrite...) {
 		real := resolve(p)
 		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", real)

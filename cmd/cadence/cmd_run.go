@@ -28,11 +28,20 @@ func claudeBin() string {
 	return "claude"
 }
 
+// opencodeBin is the opencode binary, overridable the same way.
+func opencodeBin() string {
+	if b := os.Getenv("CADENCE_OPENCODE_BIN"); b != "" {
+		return b
+	}
+	return "opencode"
+}
+
 func newEngine(st *store.Store, opt engine.Options) *engine.Engine {
 	sb := sandbox.Detect()
 	return engine.New(st, map[string]runner.Runner{
-		"shell": runner.NewShell(sb),
-		"agent": runner.NewAgent(sb, claudeBin()),
+		"shell":                         runner.NewShell(sb),
+		"agent":                         runner.NewAgent(sb, claudeBin()),
+		"agent:" + spec.BackendOpenCode: runner.NewOpenCode(sb, opencodeBin()),
 	}, sb, opt)
 }
 
@@ -45,15 +54,26 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 1 {
+	// Flags may also follow the file: cadence run wf.yaml --resume 12.
+	var files []string
+	for rest := fs.Args(); len(rest) > 0; rest = fs.Args() {
+		files = append(files, rest[0])
+		if err := fs.Parse(rest[1:]); err != nil {
+			return 2
+		}
+	}
+	if len(files) != 1 {
 		fmt.Fprintln(stderr, "usage: cadence run <workflow.yaml> [--resume ID] [--force] [--max-parallel N]")
 		return 2
 	}
 
-	wf, hash, err := loadWorkflow(fs.Arg(0))
+	wf, hash, err := loadWorkflow(files[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
+	}
+	for _, w := range wf.Warnings() {
+		fmt.Fprintf(stderr, "warning: %s\n", w)
 	}
 	st, err := openStore()
 	if err != nil {
@@ -61,12 +81,29 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
+	reportInterrupted(st, stderr)
+	if *resume != 0 && os.Getenv(resumedByScheduler) == "1" {
+		// The scheduler may have set out to continue this run more than once.
+		if done, err := st.Continued(*resume); err == nil && done {
+			fmt.Fprintf(stderr, "run %d has already been continued; nothing to do\n", *resume)
+			return 0
+		}
+	}
+	if *resume != 0 {
+		// Resuming a run that waits for a yes would stop at the same gate and
+		// leave two runs waiting, the older of which nothing ever closes.
+		if prior, err := st.GetRun(*resume); err == nil && prior.State == store.StateBlocked {
+			fmt.Fprintf(stderr, "run %d waits for approval; answer it with: cadence approve %d (or cadence reject %d)\n", *resume, *resume, *resume)
+			return 1
+		}
+	}
 
 	e := newEngine(st, engine.Options{
 		MaxParallel: *maxPar,
 		Force:       *force,
 		ResumeFrom:  *resume,
 		RunRoot:     filepath.Join(dataDir(), "runs"),
+		Origin:      runOrigin(),
 		Log:         stderr,
 	})
 
@@ -98,11 +135,18 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	if run.Error != "" {
 		fmt.Fprintf(stdout, "%s\n", run.Error)
 	}
-	if run.State != store.StateSucceeded {
-		return 1
+	switch run.State {
+	case store.StateSucceeded:
+		return 0
+	case store.StateBlocked:
+		return exitNeedsApproval
 	}
-	return 0
+	return 1
 }
+
+// exitNeedsApproval is the exit status of a run that stopped for approval:
+// not a success, since the work is not done, and not a failure either.
+const exitNeedsApproval = 3
 
 // manualExecutor runs the workflow once and keeps the resulting run so the
 // command can report it after the launcher returns.

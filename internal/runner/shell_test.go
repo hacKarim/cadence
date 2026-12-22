@@ -2,8 +2,11 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +130,109 @@ func TestShellTimeoutReturnsEvenWithABackgroundChild(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after the timeout: a background child held the output pipe open")
+	}
+}
+
+// alive reports whether a process still exists.
+func alive(pid int) bool {
+	return exec.Command("kill", "-0", strconv.Itoa(pid)).Run() == nil
+}
+
+func childPid(t *testing.T, j *jail.Jail) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(j.Out, "pid"))
+	if err != nil {
+		t.Fatalf("the step did not record its child's pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+// Stopping a step has to stop what it started. Killing only the shell left
+// its children running: a renderer, an agent's command, something holding a
+// device.
+func TestStoppingAStepKillsWhatItStarted(t *testing.T) {
+	r := shellReq(t, "sleep 60 & echo $! > out/pid; wait")
+	r.Timeout = 500 * time.Millisecond
+	res, err := NewShell(sandbox.Confined{}).Run(context.Background(), r)
+	if err != nil || !res.TimedOut {
+		t.Fatalf("res = %+v, err = %v; want a timeout", res, err)
+	}
+	pid := childPid(t, r.Jail)
+	for i := 0; i < 20 && alive(pid); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if alive(pid) {
+		exec.Command("kill", "-9", strconv.Itoa(pid)).Run()
+		t.Errorf("the step's child (pid %d) outlived the step being stopped", pid)
+	}
+}
+
+// The same holds for a step that ends by itself and leaves something behind.
+func TestAFinishedStepLeavesNothingRunning(t *testing.T) {
+	r := shellReq(t, "(sleep 60 >/dev/null 2>&1 &  echo $! > out/pid); echo done")
+	res, err := NewShell(sandbox.Confined{}).Run(context.Background(), r)
+	if err != nil || res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "done" {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	pid := childPid(t, r.Jail)
+	for i := 0; i < 20 && alive(pid); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if alive(pid) {
+		exec.Command("kill", "-9", strconv.Itoa(pid)).Run()
+		t.Errorf("a background process (pid %d) outlived the step that started it", pid)
+	}
+}
+
+// refusing stands in for an enforcing sandbox: it refuses to run anything, so
+// a step that still runs did not go through it.
+type refusing struct{ sandbox.Confined }
+
+func (refusing) Wrap(context.Context, *jail.Jail, []string, sandbox.Policy) (*exec.Cmd, error) {
+	return nil, fmt.Errorf("the sandbox was used")
+}
+
+// A step may turn the sandbox off, and may then run in a folder of its
+// choosing. Every other step still goes through the sandbox.
+func TestAStepCanRunOutsideTheSandboxInAFolderItNames(t *testing.T) {
+	project := t.TempDir()
+	r := shellReq(t, "pwd -P; echo made > here.txt; echo result > \"$CADENCE_OUT/r.txt\"")
+	r.Env = append(r.Env, "CADENCE_OUT="+r.Jail.Out)
+	r.Step.NoSandbox, r.Step.Cwd = true, project
+	res, err := NewShell(refusing{}).Run(context.Background(), r)
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	real, _ := filepath.EvalSymlinks(project)
+	if got := strings.TrimSpace(res.Stdout); got != real {
+		t.Errorf("ran in %q, want %q", got, real)
+	}
+	if _, err := os.Stat(filepath.Join(project, "here.txt")); err != nil {
+		t.Errorf("the step did not write in its cwd: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Jail.Out, "r.txt")); err != nil {
+		t.Errorf("results no longer land in the step's out folder: %v", err)
+	}
+
+	// Without a cwd it runs in its own folder, as any step does.
+	r2 := shellReq(t, "pwd -P")
+	r2.Step.NoSandbox = true
+	res, _ = NewShell(refusing{}).Run(context.Background(), r2)
+	work, _ := filepath.EvalSymlinks(r2.Jail.Work)
+	if strings.TrimSpace(res.Stdout) != work {
+		t.Errorf("ran in %q, want its own folder %q", strings.TrimSpace(res.Stdout), work)
+	}
+
+	if _, err := NewShell(refusing{}).Run(context.Background(), shellReq(t, "true")); err == nil {
+		t.Error("an ordinary step ran without going through the sandbox")
+	}
+	r3 := shellReq(t, "true")
+	r3.Step.NoSandbox, r3.Step.Cwd = true, filepath.Join(project, "missing")
+	if _, err := NewShell(refusing{}).Run(context.Background(), r3); err == nil || !strings.Contains(err.Error(), "not a folder") {
+		t.Errorf("a missing cwd: err = %v", err)
 	}
 }

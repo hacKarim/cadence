@@ -41,12 +41,16 @@ var inputNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
 
 // envAllowlist is everything a step inherits from the parent process.
 // Anything else must be declared on the step.
-var envAllowlist = []string{"PATH", "HOME", "TERM", "LANG", "LC_ALL", "TZ", "SHELL", "TMPDIR"}
+//
+// USER and LOGNAME name the account and carry no secret. They are here
+// because the claude CLI looks its stored login up by user name: without
+// USER it reports "Not logged in" even though the credentials are reachable.
+var envAllowlist = []string{"PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "TZ", "SHELL", "TMPDIR"}
 
 // agentEnvPrefixes are the variables the claude CLI needs to authenticate.
 // They reach agent steps only: a shell step has no use for them, and every
 // step has a network.
-var agentEnvPrefixes = []string{"ANTHROPIC_", "CLAUDE_"}
+var agentEnvPrefixes = []string{"ANTHROPIC_", "CLAUDE_", "OPENCODE_"}
 
 // Create builds the tree for one item of one step under a run directory.
 func Create(runDir, stepID string, itemIndex int) (*Jail, error) {
@@ -136,6 +140,14 @@ func (j *Jail) Env(st spec.Step, sc template.Scope, parent []string) ([]string, 
 	// denying access, which is what an enforcing sandbox does, breaks mktemp,
 	// git, pip and anything using the standard library's temp helpers.
 	keep["TMPDIR"] = j.Tmp
+	// The claude CLI does not follow TMPDIR on macOS: it writes its own temp
+	// files, including one after every shell command the agent runs, to /tmp.
+	// A sandboxed step cannot write there, so each command came back as
+	// failed. This variable is the CLI's documented way to move them, and it
+	// is set last so a value inherited from the parent cannot point it back.
+	if st.IsAgent() {
+		keep["CLAUDE_CODE_TMPDIR"] = j.Tmp
+	}
 	out := make([]string, 0, len(keep))
 	for k, v := range keep {
 		out = append(out, k+"="+v)

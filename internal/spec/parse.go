@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -54,6 +55,12 @@ func (w *Workflow) applyDefaults() {
 	if w.Concurrency == "" {
 		w.Concurrency = ConcurrencySkip
 	}
+	if w.UsageLimit.Action == "" {
+		w.UsageLimit.Action = LimitWait
+	}
+	if w.UsageLimit.MaxWait == 0 {
+		w.UsageLimit.MaxWait = DefaultLimitMaxWait
+	}
 	for i := range w.Steps {
 		s := &w.Steps[i]
 		if s.Cache == "" {
@@ -74,7 +81,13 @@ func (w *Workflow) applyDefaults() {
 		if s.Workdir == "" {
 			s.Workdir = w.Defaults.Workdir
 		}
-		if s.Agent != nil && s.Agent.Model == "" {
+		if s.Agent != nil && s.Agent.Backend == "" {
+			s.Agent.Backend = w.Defaults.Backend
+		}
+		// A model name belongs to one backend. The default model reaches
+		// only the steps that run on the default backend: handed to another
+		// one it would be a name that backend does not know.
+		if s.Agent != nil && s.Agent.Model == "" && s.AgentBackend() == defaultBackend(w.Defaults.Backend) {
 			s.Agent.Model = w.Defaults.Model
 		}
 	}
@@ -235,6 +248,32 @@ func (b *Backoff) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// UnmarshalYAML decodes a usage_limit block.
+func (u *UsageLimitSpec) UnmarshalYAML(n *yaml.Node) error {
+	var raw struct {
+		Action  string `yaml:"action"`
+		MaxWait string `yaml:"max_wait"`
+	}
+	if err := n.Decode(&raw); err != nil {
+		return err
+	}
+	switch LimitAction(raw.Action) {
+	case "", LimitWait, LimitFail:
+		u.Action = LimitAction(raw.Action)
+	default:
+		return enumError("usage_limit.action", raw.Action, "wait", "fail")
+	}
+	d, err := parseDur("usage_limit.max_wait", raw.MaxWait)
+	if err != nil {
+		return err
+	}
+	if d < 0 {
+		return fmt.Errorf("usage_limit.max_wait: %q must not be negative", raw.MaxWait)
+	}
+	u.MaxWait = d
+	return nil
+}
+
 // UnmarshalYAML decodes workflow defaults, converting its duration strings.
 func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 	var raw struct {
@@ -243,6 +282,7 @@ func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 		Backoff *Backoff `yaml:"backoff"`
 		Workdir string   `yaml:"workdir"`
 		Model   string   `yaml:"model"`
+		Backend string   `yaml:"backend"`
 	}
 	if err := n.Decode(&raw); err != nil {
 		return err
@@ -251,7 +291,7 @@ func (d *Defaults) UnmarshalYAML(n *yaml.Node) error {
 	if err != nil {
 		return err
 	}
-	d.Timeout, d.Retries, d.Backoff, d.Workdir, d.Model = t, raw.Retries, raw.Backoff, raw.Workdir, raw.Model
+	d.Timeout, d.Retries, d.Backoff, d.Workdir, d.Model, d.Backend = t, raw.Retries, raw.Backoff, raw.Workdir, raw.Model, raw.Backend
 	return nil
 }
 
@@ -278,10 +318,32 @@ func (s *Step) UnmarshalYAML(n *yaml.Node) error {
 		Retries       int                   `yaml:"retries"`
 		Backoff       *Backoff              `yaml:"backoff"`
 		OnItemFailure ItemFailureMode       `yaml:"on_item_failure"`
+		Approval      any                   `yaml:"approval"`
+		ApprovalTTL   string                `yaml:"approval_timeout"`
+		Resources     []string              `yaml:"resources"`
+		Sandbox       *bool                 `yaml:"sandbox"`
+		Cwd           string                `yaml:"cwd"`
 	}
 	if err := n.Decode(&raw); err != nil {
 		return err
 	}
+	// approval is either a yes, or the question to ask.
+	switch v := raw.Approval.(type) {
+	case nil:
+	case bool:
+		s.NeedsApproval = v
+	case string:
+		s.NeedsApproval, s.Approval = strings.TrimSpace(v) != "", strings.TrimSpace(v)
+	default:
+		return fmt.Errorf("step %q: approval: must be true or the question to ask, not %v", raw.ID, v)
+	}
+	at, err := parseDur(fmt.Sprintf("step %q: approval_timeout", raw.ID), raw.ApprovalTTL)
+	if err != nil {
+		return err
+	}
+	s.ApprovalTimeout = at
+	s.Resources = raw.Resources
+	s.NoSandbox, s.Cwd = raw.Sandbox != nil && !*raw.Sandbox, strings.TrimSpace(raw.Cwd)
 	t, err := parseDur(fmt.Sprintf("step %q: timeout", raw.ID), raw.Timeout)
 	if err != nil {
 		return err
@@ -299,6 +361,7 @@ func (a *AgentSpec) UnmarshalYAML(n *yaml.Node) error {
 	var raw struct {
 		Prompt              string   `yaml:"prompt"`
 		Model               string   `yaml:"model"`
+		Backend             string   `yaml:"backend"`
 		Tools               []string `yaml:"tools"`
 		Extract             *Extract `yaml:"extract"`
 		ElevatedPermissions bool     `yaml:"elevated_permissions"`
@@ -307,6 +370,7 @@ func (a *AgentSpec) UnmarshalYAML(n *yaml.Node) error {
 		return err
 	}
 	a.Prompt, a.Model, a.Tools, a.Extract, a.ElevatedPermissions = raw.Prompt, raw.Model, raw.Tools, raw.Extract, raw.ElevatedPermissions
+	a.Backend = raw.Backend
 	return nil
 }
 
@@ -321,6 +385,7 @@ func (w *Workflow) UnmarshalYAML(n *yaml.Node) error {
 		Catchup        bool            `yaml:"catchup"`
 		RequireSandbox bool            `yaml:"require_sandbox"`
 		Defaults       Defaults        `yaml:"defaults"`
+		UsageLimit     UsageLimitSpec  `yaml:"usage_limit"`
 		Notify         *NotifySpec     `yaml:"notify"`
 		Steps          []Step          `yaml:"steps"`
 	}
@@ -330,6 +395,7 @@ func (w *Workflow) UnmarshalYAML(n *yaml.Node) error {
 	w.Name, w.Description, w.Schedule, w.Timezone = raw.Name, raw.Description, raw.Schedule, raw.Timezone
 	w.Concurrency, w.Catchup, w.RequireSandbox = raw.Concurrency, raw.Catchup, raw.RequireSandbox
 	w.Defaults, w.Notify, w.Steps = raw.Defaults, raw.Notify, raw.Steps
+	w.UsageLimit = raw.UsageLimit
 	return nil
 }
 
@@ -346,4 +412,11 @@ func (ns *NotifySpec) UnmarshalYAML(n *yaml.Node) error {
 	}
 	ns.On, ns.Slack, ns.Discord = raw.On, raw.Slack, raw.Discord
 	return nil
+}
+
+func defaultBackend(b string) string {
+	if b == "" {
+		return BackendClaude
+	}
+	return b
 }

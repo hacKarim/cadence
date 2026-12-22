@@ -31,6 +31,10 @@ type Request struct {
 	Prompt  string
 	Env     []string
 	Timeout time.Duration
+	// ResumeSession, when set, continues that agent session instead of
+	// starting a new one. The engine sets it after a usage limit interrupted
+	// an attempt, so the work already done is not paid for twice.
+	ResumeSession string
 }
 
 // Result is what one step item produced. For an agent step Stdout holds the
@@ -43,7 +47,19 @@ type Result struct {
 	InputTokens  int
 	OutputTokens int
 	CostUSD      float64
-	TimedOut     bool
+	// CacheReadTokens and CacheWriteTokens are the prompt-cache share of the
+	// input, reported apart from InputTokens.
+	CacheReadTokens  int
+	CacheWriteTokens int
+	// Turns is how many agent turns the call took, and Model what served it.
+	Turns    int
+	Model    string
+	TimedOut bool
+	// SessionID identifies the agent session, so it can be continued.
+	SessionID string
+	// Limit is set when the call was refused by a usage limit rather than
+	// failing on its own account.
+	Limit *UsageLimit
 }
 
 // Runner executes a request. A non-nil error means the step could not be run
@@ -109,8 +125,10 @@ func capture(ctx context.Context, cmd *exec.Cmd, j *jail.Jail, timeout time.Dura
 		cmd.Stdin = bytes.NewBufferString(stdin)
 	}
 
+	ownGroup(cmd)
 	start := time.Now()
 	runErr := cmd.Run()
+	_ = killGroup(cmd) // whatever the step left running goes with it
 	res := &Result{
 		Stdout:   outCap.String(),
 		Stderr:   errCap.String(),
