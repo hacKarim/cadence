@@ -255,16 +255,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let symbol: String
         var title = ""
         if !blocked.isEmpty {
-            symbol = "bell.badge.fill"; title = " \(blocked.count)"
+            symbol = "metronome.fill"; title = " \(blocked.count)"
         } else if !running.isEmpty || !busy.isEmpty {
-            symbol = "arrow.triangle.2.circlepath"
-        } else if daemonRunning {
-            symbol = "clock"
+            symbol = "metronome.fill"
         } else {
-            symbol = "pause.circle"
+            symbol = "metronome"
         }
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "cadence")
+            ?? NSImage(systemSymbolName: "clock", accessibilityDescription: "cadence")
         img?.isTemplate = true
+        button.appearsDisabled = !daemonRunning && blocked.isEmpty
         button.image = img
         button.title = title
         button.imagePosition = .imageLeading

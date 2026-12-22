@@ -8,8 +8,8 @@ contrib/menubar/build.sh          # builds and installs ~/Applications/CadenceBa
 open ~/Applications/CadenceBar.app
 ```
 
-- **Icon**: clock = scheduling on, nothing waiting · circling arrows = a workflow is running · bell with a number =
-  runs waiting for your approval · pause = scheduling off.
+- **Icon** (a metronome): outline = scheduling on, nothing waiting · filled = a workflow is running · filled with a number =
+  runs waiting for your approval · dimmed = scheduling off.
 - **Menu**: pause/start scheduling; runs waiting for you (Approve, Reject, Show details, Open ready folder); the next
   time each scheduled workflow fires (computed from its `schedule` and `timezone`); recent runs; open the workflows
   folder or `~/.cadence/daemon.log`; "Open at login" (writes `~/Library/LaunchAgents/com.cadence.menubar.plist`).
