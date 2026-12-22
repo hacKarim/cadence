@@ -401,3 +401,11 @@ func TestSweepClosesRunsWhoseProcessIsGone(t *testing.T) {
 		t.Errorf("a second sweep closed %d more runs", len(again))
 	}
 }
+
+func TestRunNotesOfAnEmptyStore(t *testing.T) {
+	st := openTemp(t)
+	notes, err := st.RunNotes(time.Now(), time.Hour)
+	if err != nil || len(notes) != 0 {
+		t.Fatalf("notes = %v, err = %v", notes, err)
+	}
+}

@@ -3,6 +3,7 @@ package spec
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -103,13 +104,22 @@ func (w *Workflow) Validate() error {
 }
 
 func (w *Workflow) validateStep(s *Step, known map[string]bool, add func(step, field, msg string)) {
-	for _, r := range s.Resources {
+	for i, r := range s.Resources {
+		if slices.Contains(s.Resources[:i], r) {
+			add(s.ID, "resources", fmt.Sprintf("%q is listed twice", r))
+		}
 		if !resourceNameRe.MatchString(r) {
 			add(s.ID, "resources", fmt.Sprintf("%q is not a resource name: use lower-case letters, digits, - and _", r))
 		}
 	}
 	if s.NoSandbox && w.RequireSandbox {
 		add(s.ID, "sandbox", "the workflow sets require_sandbox: true, so no step of it may turn the sandbox off")
+	}
+	if s.ApprovalTimeout != 0 && !s.NeedsApproval {
+		add(s.ID, "approval_timeout", "only applies to a step with approval")
+	}
+	if s.ApprovalTimeout < 0 {
+		add(s.ID, "approval_timeout", "must not be negative")
 	}
 	if s.Cwd != "" {
 		switch {

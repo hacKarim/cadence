@@ -10,6 +10,7 @@ import (
 
 	"github.com/hacKarim/cadence/internal/runner"
 	"github.com/hacKarim/cadence/internal/sandbox"
+	"github.com/hacKarim/cadence/internal/spec"
 	"github.com/hacKarim/cadence/internal/store"
 )
 
@@ -206,5 +207,107 @@ func TestWaitingForAResourceEndsWhenTheRunIsCancelled(t *testing.T) {
 	run, _ := e.Run(ctx, parse(t, "name: w\nsteps:\n  - id: post\n    resources: [gpu]\n    run: x\n"), "h")
 	if run.State != store.StateCancelled || f.CallCount("post") != 0 {
 		t.Errorf("run = %s, post ran %d times; want cancelled without running", run.State, f.CallCount("post"))
+	}
+}
+
+// A gate with approval_timeout records a deadline; past it the run is ended
+// as expired, cannot be approved any more, and no longer holds the schedule.
+func TestApprovalExpires(t *testing.T) {
+	wf := parse(t, `
+name: inbox
+steps:
+  - id: draft
+    run: echo draft
+  - id: send
+    needs: [draft]
+    approval: "Send?"
+    approval_timeout: 30m
+    run: echo send
+`)
+	if got, _ := wf.Step("send"); got.ApprovalTimeout != 30*time.Minute {
+		t.Fatalf("ApprovalTimeout = %v", got.ApprovalTimeout)
+	}
+	e, _, st := harness(t, nil)
+	run, err := e.Run(context.Background(), wf, "h1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.State != store.StateBlocked || !strings.Contains(run.Error, " until ") {
+		t.Fatalf("run = %s %q, want blocked with a deadline", run.State, run.Error)
+	}
+	at, err := st.ApprovalDeadline(run.ID)
+	if err != nil || at == nil || time.Until(*at) < 29*time.Minute || time.Until(*at) > 31*time.Minute {
+		t.Fatalf("deadline = %v, %v", at, err)
+	}
+	if got, _ := st.ExpireBlocked(time.Now().Add(29 * time.Minute)); len(got) != 0 {
+		t.Fatalf("expired early: %+v", got)
+	}
+	got, err := st.ExpireBlocked(time.Now().Add(31 * time.Minute))
+	if err != nil || len(got) != 1 || got[0].ID != run.ID {
+		t.Fatalf("ExpireBlocked = %+v, %v", got, err)
+	}
+	after, _ := st.GetRun(run.ID)
+	if after.State != store.StateCancelled || !strings.HasPrefix(after.Error, store.ExpiredNote) {
+		t.Errorf("after expiry: %s %q", after.State, after.Error)
+	}
+	if b, _ := st.BlockedRun("inbox"); b != nil {
+		t.Errorf("an expired run still blocks the schedule: %+v", b)
+	}
+	if _, err := st.Approve(run.ID); err == nil {
+		t.Error("an expired run could still be approved")
+	}
+	if again, _ := st.ExpireBlocked(time.Now().Add(time.Hour)); len(again) != 0 {
+		t.Errorf("expired twice: %+v", again)
+	}
+}
+
+// Without approval_timeout a blocked run waits for ever.
+func TestApprovalWithoutTimeoutNeverExpires(t *testing.T) {
+	wf := parse(t, "name: w\nsteps:\n  - id: a\n    approval: true\n    run: echo a\n")
+	e, _, st := harness(t, nil)
+	run, _ := e.Run(context.Background(), wf, "h")
+	if got, _ := st.ExpireBlocked(time.Now().Add(1000 * time.Hour)); len(got) != 0 {
+		t.Fatalf("expired a run with no limit: %+v", got)
+	}
+	if r, _ := st.GetRun(run.ID); r.State != store.StateBlocked {
+		t.Errorf("state = %s", r.State)
+	}
+}
+
+func TestApprovalTimeoutNeedsApproval(t *testing.T) {
+	wf, err := spec.Parse([]byte("name: w\nsteps:\n  - id: a\n    approval_timeout: 5m\n    run: echo a\n"))
+	if err == nil {
+		err = wf.Validate()
+	}
+	if err == nil || !strings.Contains(err.Error(), "approval_timeout") {
+		t.Errorf("err = %v, want a complaint about approval_timeout", err)
+	}
+}
+
+// The yes belongs to the run that stopped at the gate, and a run further down
+// the chain of continuations still has it: a continuation that is itself
+// interrupted and resumed must not ask again.
+func TestApprovalIsInheritedDownTheChainOfContinuations(t *testing.T) {
+	e, f, st := harness(t, nil)
+	wf := parse(t, gatedWorkflow)
+	first, _ := e.Run(context.Background(), wf, "h")
+	if _, err := st.Approve(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Approve(first.ID); err == nil {
+		t.Error("the same run was approved twice")
+	}
+	if err := st.Reject(first.ID); err == nil {
+		t.Error("an approved run was rejected")
+	}
+	second, _ := resumeEngine(t, st, f, first.ID).Run(context.Background(), wf, "h")
+	if second.State != store.StateSucceeded {
+		t.Fatalf("continuation = %s %q", second.State, second.Error)
+	}
+	if ok, err := st.Approved(second.ID, "post"); err != nil || !ok {
+		t.Errorf("Approved(continuation) = %v, %v; want the approval inherited", ok, err)
+	}
+	if ok, _ := st.Approved(second.ID, "make"); ok {
+		t.Error("a step nobody approved reads as approved")
 	}
 }

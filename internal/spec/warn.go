@@ -47,6 +47,9 @@ func (w *Workflow) Warnings() []string {
 			case !usesSh.MatchString(action):
 				out = append(out, fmt.Sprintf("step %q: run: puts %s into a shell command as it is, so quotes or $( ) in that text would run as commands. Write {{ sh %s }} instead, without quotes around it.",
 					st.ID, shown, action))
+			case insideSingleQuotes(st.Run, loc[0]):
+				out = append(out, fmt.Sprintf("step %q: run: %s is inside single quotes, which end where sh begins its own, leaving the text unquoted. Remove the quotes: sh already makes it one safe word.",
+					st.ID, shown))
 			case insideDoubleQuotes(st.Run, loc[0]):
 				out = append(out, fmt.Sprintf("step %q: run: %s is inside double quotes, where $( ) in the text would still run. Remove the quotes: sh already makes it one safe word.",
 					st.ID, shown))
@@ -59,6 +62,17 @@ func (w *Workflow) Warnings() []string {
 // insideDoubleQuotes reports whether position at of a shell line falls
 // inside a double-quoted string, going by the quotes before it on its line.
 func insideDoubleQuotes(script string, at int) bool {
+	double, _ := quotesAt(script, at)
+	return double
+}
+
+// insideSingleQuotes is the same for a single-quoted string.
+func insideSingleQuotes(script string, at int) bool {
+	_, single := quotesAt(script, at)
+	return single
+}
+
+func quotesAt(script string, at int) (bool, bool) {
 	line := script[strings.LastIndexByte(script[:at], '\n')+1 : at]
 	in, single := false, false
 	for i := 0; i < len(line); i++ {
@@ -71,5 +85,5 @@ func insideDoubleQuotes(script string, at int) bool {
 			in = !in
 		}
 	}
-	return in
+	return in, single
 }

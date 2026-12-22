@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,8 +244,22 @@ func (e *Engine) Run(ctx context.Context, wf *spec.Workflow, wfHash string) (*st
 		return e.finish(run, store.StateFailed, e.failureSummary(rs)), nil
 	case len(rs.blocked) > 0:
 		sort.Strings(rs.blocked)
-		return e.finish(run, store.StateBlocked, fmt.Sprintf("waiting for your approval of %s; approve with: cadence approve %d",
-			strings.Join(rs.blocked, ", "), run.ID)), nil
+		// The run waits as long as its most impatient gate allows.
+		var wait time.Duration
+		for _, id := range rs.blocked {
+			if st, ok := wf.Step(id); ok && st.ApprovalTimeout > 0 && (wait == 0 || st.ApprovalTimeout < wait) {
+				wait = st.ApprovalTimeout
+			}
+		}
+		until := ""
+		if wait > 0 {
+			deadline := time.Now().Add(wait)
+			if err := e.store.SetApprovalDeadline(run.ID, deadline); err == nil {
+				until = " until " + deadline.Local().Format("15:04")
+			}
+		}
+		return e.finish(run, store.StateBlocked, fmt.Sprintf("waiting for your approval of %s%s; approve with: cadence approve %d",
+			strings.Join(rs.blocked, ", "), until, run.ID)), nil
 	case len(rs.failed) > 0:
 		return e.finish(run, store.StateFailed, e.failureSummary(rs)), nil
 	default:
@@ -611,7 +626,24 @@ func (e *Engine) finishStep(row *store.StepRun, state store.State, msg string) s
 // runItem executes a single step item inside its own jail: stage, consult the
 // cache, run with retries, then extract.
 func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc template.Scope, index int, input any) (*store.StepItem, error) {
-	j, err := jail.Create(rs.run.RunDir, st.ID, index)
+	// An item that was waiting for a usage limit when the run being resumed
+	// stopped goes back into the folder it was working in and continues its
+	// agent session there: the session belongs to that folder, and what the
+	// agent had already written is in it.
+	runDir, session := rs.run.RunDir, ""
+	// --force asks for the work to be done again, so nothing is continued.
+	if e.opt.ResumeFrom != 0 && !e.opt.Force && st.IsAgent() {
+		if p, err := e.store.ParkedItem(e.opt.ResumeFrom, st.ID, index); err == nil && p != nil && p.Session != "" {
+			// JailDir is <run dir>/<step>/<index>/work/out.
+			if prior := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(p.JailDir)))); prior != "." && prior != "/" {
+				if _, err := os.Stat(filepath.Join(prior, st.ID, strconv.Itoa(index), "work")); err == nil {
+					runDir, session = prior, p.Session
+					e.logf("step %q item %d: continuing the session it had when run %d stopped", st.ID, index, e.opt.ResumeFrom)
+				}
+			}
+		}
+	}
+	j, err := jail.Create(runDir, st.ID, index)
 	if err != nil {
 		return nil, err
 	}
@@ -637,15 +669,22 @@ func (e *Engine) runItem(ctx context.Context, st *spec.Step, rs *runState, sc te
 		return item, nil
 	}
 
-	if err := j.Stage(*st, sc); err != nil {
-		return fail(err.Error())
+	// A folder being continued was staged by the run that began it, and its
+	// staged files are read-only: staging again would fail on them.
+	if session == "" {
+		if err := j.Stage(*st, sc); err != nil {
+			return fail(err.Error())
+		}
 	}
 	env, err := j.Env(*st, sc, os.Environ())
 	if err != nil {
 		return fail(err.Error())
 	}
+	// A step may need to know which run it belongs to, to keep its own
+	// records straight across runs.
+	env = append(env, fmt.Sprintf("CADENCE_RUN_ID=%d", rs.run.ID), "CADENCE_WORKFLOW="+rs.run.Workflow)
 
-	req := runner.Request{Step: *st, Jail: j, Env: env, Timeout: st.Timeout}
+	req := runner.Request{Step: *st, Jail: j, Env: env, Timeout: st.Timeout, ResumeSession: session}
 	kind := "shell"
 	rendered := ""
 	if st.IsAgent() {
@@ -794,7 +833,11 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 			// An instant this item has already waited for is not waited for
 			// twice.
 			if until := e.gate.get(); until.After(e.opt.Clock.Now()) && until.After(parkedUntil) {
+				_ = e.store.MarkParked(item.ID, req.ResumeSession, until)
 				e.park(ctx, st.ID, item, until, "usage limit reached by another step")
+				if ctx.Err() == nil {
+					_ = e.store.ClearParked(item.ID)
+				}
 				parkedUntil = until
 			}
 			if ctx.Err() != nil {
@@ -817,7 +860,14 @@ func (e *Engine) attempt(ctx context.Context, rn runner.Runner, req runner.Reque
 			waited += until.Sub(e.opt.Clock.Now())
 			limitWaits++
 			e.gate.raise(until)
+			// Written down before the wait, with the session to continue: if
+			// this process does not live to see the reset, the run can still
+			// be picked up where it stopped.
+			_ = e.store.MarkParked(item.ID, res.SessionID, until)
 			e.park(ctx, st.ID, item, until, res.Limit.String())
+			if ctx.Err() == nil {
+				_ = e.store.ClearParked(item.ID)
+			}
 			parkedUntil = until
 			if ctx.Err() != nil {
 				break

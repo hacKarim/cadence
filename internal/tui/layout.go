@@ -40,7 +40,8 @@ type Screen struct {
 	Rows      []Row // the sidebar: section headers and runs
 	RowSel    int   // index into Rows of the selected run, -1 for none
 	Summaries map[int64]store.RunSummary
-	Tree      *store.RunTree // the selected run, nil while it loads
+	Notes     map[int64]store.RunNote // deadlines and continuations, for the runs that have any
+	Tree      *store.RunTree          // the selected run, nil while it loads
 	StepSel   int
 	Pane      Pane     // what the lower half shows
 	Output    []string // that pane's lines, already wrapped
@@ -134,9 +135,11 @@ func Layout(s Screen) Geometry {
 	nSteps := 0
 	if s.Tree != nil {
 		nSteps = len(s.Tree.Steps)
-		if s.Tree.Run.Error != "" {
-			head = 4
+		cw := g.MainW - 4
+		if cw < 1 {
+			cw = 1
 		}
+		head = len(runHead(s, cw))
 	}
 	g.StepRows = nSteps
 	if most := (inner - head - 4) / 2; g.StepRows > most {
@@ -417,6 +420,8 @@ func helpLines() []string {
 		styleBad.Render("x") + " failed      " + styleDim.Render("-") + " skipped  " + styleDim.Render("/") + " cancelled " +
 			styleDim.Render(".") + " not started",
 		styleNeeds.Render("!") + " needs your approval   " + styleGood.Render("^") + " approved, continued in a later run",
+		styleDim.Render("A run that stopped while waiting on a usage limit keeps its ~ : the scheduler continues it after the reset."),
+		styleDim.Render("A run whose approval has a time limit is ended (/) when nobody answers in time."),
 	}
 }
 
@@ -490,15 +495,20 @@ func renderRunList(s Screen, g Geometry) string {
 			lines = append(lines, spread(styleGroup.Render("▾ "+truncate(row.Header, cw-3-len([]rune(row.Detail)))), styleDim.Render(row.Detail), cw))
 			continue
 		}
-		lines = append(lines, runRow(*row.Run, s.Summaries[row.Run.ID], i == s.RowSel, focused, cw, s.Group == GroupDay, s.Now))
+		lines = append(lines, runRow(*row.Run, s.Summaries[row.Run.ID], s.Notes[row.Run.ID], i == s.RowSel, focused, cw, s.Group == GroupDay, s.Now))
 	}
 	return box(lines, g.SideW, g.PaneH, focused)
 }
 
 // runState is the state a run is shown in. A run parked on a usage limit is
 // still "running" in the store; what its reader needs to know is that it waits.
-func runState(r store.Run, sum store.RunSummary) store.State {
+// So is a run that stopped while parked and that the scheduler will continue:
+// it is recorded as failed, but nothing went wrong and nothing is lost.
+func runState(r store.Run, sum store.RunSummary, note store.RunNote) store.State {
 	if r.State == store.StateRunning && sum.Waiting > 0 {
+		return store.StateWaiting
+	}
+	if note.ContinuesAt != nil {
 		return store.StateWaiting
 	}
 	return r.State
@@ -506,12 +516,12 @@ func runState(r store.Run, sum store.RunSummary) store.State {
 
 // runRow is one line of the sidebar. The selection marker is a character and
 // not only a colour, so it survives output that carries no styling.
-func runRow(r store.Run, sum store.RunSummary, selected, focused bool, width int, underDay bool, now time.Time) string {
+func runRow(r store.Run, sum store.RunSummary, note store.RunNote, selected, focused bool, width int, underDay bool, now time.Time) string {
 	marker := "  "
 	if selected {
 		marker = "▸ "
 	}
-	state := runState(r, sum)
+	state := runState(r, sum, note)
 	id := fmt.Sprintf("#%d", r.ID)
 	dur := took(r.StartedAt, r.EndedAt, now)
 	tail := fmt.Sprintf("%s %6s", startLabel(r.StartedAt, underDay), dur)
@@ -530,20 +540,14 @@ func runRow(r store.Run, sum store.RunSummary, selected, focused bool, width int
 	return marker + stateStyle(state).Render(glyph(state)) + " " + styleDim.Render(id) + " " + name + " " + styleDim.Render(tail)
 }
 
-func runLines(s Screen, g Geometry, cw int) []string {
-	switch {
-	case s.Totals.Runs == 0:
-		return []string{styleDim.Render("Nothing has run yet."), "",
-			"Start a workflow with  " + styleKey.Render("cadence run <workflow.yaml>"),
-			"or schedule them with  " + styleKey.Render("cadence daemon")}
-	case s.RowSel < 0 || s.RowSel >= len(s.Rows) || s.Rows[s.RowSel].Run == nil:
-		return []string{styleDim.Render("No run matches the filter. Press f to change it, or esc to clear a search.")}
-	case s.Tree == nil:
-		return []string{styleDim.Render("loading…")}
-	}
+// runHead is the top of the run pane: title, facts, usage, and what the run
+// is waiting for or why it ended. Layout counts these lines to place the
+// steps under them, so both go through here.
+func runHead(s Screen, cw int) []string {
 	run := s.Tree.Run
 	sum := s.Summaries[run.ID]
-	state := runState(run, sum)
+	note := s.Notes[run.ID]
+	state := runState(run, sum, note)
 
 	title := styleTitle.Render(fmt.Sprintf("run %d · %s", run.ID, run.Workflow)) + "  " + badge(state)
 	facts := []string{"started " + run.StartedAt.Local().Format("Mon Jan 2 2006 15:04:05") + " (" + agoWords(run.StartedAt, s.Now) + ")", "took " + took(run.StartedAt, run.EndedAt, s.Now)}
@@ -556,10 +560,43 @@ func runLines(s Screen, g Geometry, cw int) []string {
 	if run.ResumedFrom != nil {
 		facts = append(facts, fmt.Sprintf("resumed from #%d", *run.ResumedFrom))
 	}
+	if note.ContinuedBy != 0 {
+		facts = append(facts, fmt.Sprintf("continued as #%d", note.ContinuedBy))
+	}
 	lines := []string{title, styleDim.Render(strings.Join(facts, " · ")), usageLine(sum)}
-	if run.Error != "" {
+	switch {
+	case note.ContinuesAt != nil:
+		// The stored error says "interrupted"; what matters is what happens next.
+		for _, l := range wrapPlain(continuesLine(*note.ContinuesAt, len(s.Daemons) > 0, s.Now), cw) {
+			lines = append(lines, styleWait.Render(l))
+		}
+	case note.ApproveBy != nil && run.State == store.StateBlocked:
+		// said below, with the time left
+	case run.Error != "":
 		lines = append(lines, styleBad.Render(run.Error))
 	}
+	if note.WaitsUntil != nil {
+		lines = append(lines, styleWait.Render("waiting on a usage limit until "+dueAt(*note.WaitsUntil, s.Now)+"; it carries on by itself"))
+	}
+	if note.ApproveBy != nil && run.State == store.StateBlocked {
+		lines = append(lines, styleNeeds.Render("waits for your approval until "+dueAt(*note.ApproveBy, s.Now)+"; unanswered, the run is ended · a approve · x reject"))
+	}
+
+	return lines
+}
+
+func runLines(s Screen, g Geometry, cw int) []string {
+	switch {
+	case s.Totals.Runs == 0:
+		return []string{styleDim.Render("Nothing has run yet."), "",
+			"Start a workflow with  " + styleKey.Render("cadence run <workflow.yaml>"),
+			"or schedule them with  " + styleKey.Render("cadence daemon")}
+	case s.RowSel < 0 || s.RowSel >= len(s.Rows) || s.Rows[s.RowSel].Run == nil:
+		return []string{styleDim.Render("No run matches the filter. Press f to change it, or esc to clear a search.")}
+	case s.Tree == nil:
+		return []string{styleDim.Render("loading…")}
+	}
+	lines := runHead(s, cw)
 
 	cols := stepColumns(cw)
 	lines = append(lines, "", heading("STEPS", s.Focus == FocusSteps)+styleDim.Render(stepHeader(cols)))
@@ -960,7 +997,7 @@ func workflowLines(s Screen, cw int) []string {
 		lines = append(lines, "", styleHeading.Render("RECENT RUNS"))
 		for _, r := range w.History {
 			sum := s.Summaries[r.ID]
-			state := runState(r, sum)
+			state := runState(r, sum, s.Notes[r.ID])
 			lines = append(lines, "  "+stateStyle(state).Render(glyph(state)+fmt.Sprintf(" %-10s", state))+
 				styleDim.Render(fmt.Sprintf(" #%-5d", r.ID))+fmt.Sprintf(" %-8s", took(r.StartedAt, r.EndedAt, s.Now))+
 				styleCost.Render(fmt.Sprintf(" %8s", money(sum.CostUSD)))+styleTokens.Render(fmt.Sprintf(" %7s", tokensOrDash(sum.TotalTokens())))+

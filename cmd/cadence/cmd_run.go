@@ -65,6 +65,14 @@ func cmdRun(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 	reportInterrupted(st, stderr)
+	if *resume != 0 {
+		// Resuming a run that waits for a yes would stop at the same gate and
+		// leave two runs waiting, the older of which nothing ever closes.
+		if prior, err := st.GetRun(*resume); err == nil && prior.State == store.StateBlocked {
+			fmt.Fprintf(stderr, "run %d waits for approval; answer it with: cadence approve %d (or cadence reject %d)\n", *resume, *resume, *resume)
+			return 1
+		}
+	}
 
 	e := newEngine(st, engine.Options{
 		MaxParallel: *maxPar,

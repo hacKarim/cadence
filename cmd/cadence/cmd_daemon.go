@@ -77,6 +77,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	// Runs record the file they came from; a relative path would only mean
+	// something from the folder the scheduler happened to start in.
+	if abs, err := filepath.Abs(*dir); err == nil {
+		*dir = abs
+	}
 	if _, err := os.Stat(*dir); err != nil {
 		fmt.Fprintf(stderr, "workflow directory: %v\n", err)
 		return 1
@@ -94,6 +99,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 		Store:    st,
 		Launcher: &schedule.Launcher{Store: st, Origin: origin, Exec: engineExecutor{store: st, out: stdout, origin: origin}},
 		Log:      stdout,
+		Resume:   resumeDetached,
 	}
 
 	reportInterrupted(st, stdout)

@@ -171,6 +171,10 @@ type Step struct {
 	// it. Approval is the question they are shown; it may be empty.
 	NeedsApproval bool
 	Approval      string
+	// ApprovalTimeout is how long the run waits for that approval before it
+	// is ended as expired, so a question nobody saw does not hold up every
+	// later run of the workflow. Zero waits for ever.
+	ApprovalTimeout time.Duration
 	// NoSandbox runs the step without the OS sandbox: it can read and write
 	// whatever the user can. It is an explicit, per-step choice for work the
 	// sandbox cannot host, such as a headless browser or an agent that has

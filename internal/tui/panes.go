@@ -408,6 +408,8 @@ func originLabel(r store.Run) string {
 		return "daemon in a terminal"
 	case store.OriginDaemonService:
 		return "daemon as a service"
+	case store.OriginDaemonBackground:
+		return "daemon in the background"
 	}
 	// Recorded before origins were: the trigger is all there is to go on.
 	if r.Trigger == "schedule" {
@@ -423,8 +425,11 @@ func daemonStatus(ds []store.Daemon, now time.Time) string {
 	}
 	d := ds[0]
 	where := "terminal"
-	if d.Origin == store.OriginDaemonService {
+	switch d.Origin {
+	case store.OriginDaemonService:
 		where = "service"
+	case store.OriginDaemonBackground:
+		where = "background"
 	}
 	text := fmt.Sprintf("● scheduler up · %s · %s", where, span(now.Sub(d.StartedAt).Truncate(time.Second)))
 	if len(ds) > 1 {

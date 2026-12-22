@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hacKarim/cadence/internal/jail"
 	"github.com/hacKarim/cadence/internal/store"
@@ -142,5 +143,12 @@ func reportInterrupted(st *store.Store, out io.Writer) {
 	for _, r := range swept {
 		fmt.Fprintf(out, "cadence: run %d of %s was interrupted (its process, pid %d, is gone); marked failed. Resume it with: cadence run <workflow.yaml> --resume %d\n",
 			r.ID, r.Workflow, r.PID, r.ID)
+	}
+	expired, err := st.ExpireBlocked(time.Now())
+	if err != nil {
+		fmt.Fprintf(out, "cadence: checking for expired approvals: %v\n", err)
+	}
+	for _, r := range expired {
+		fmt.Fprintf(out, "cadence: run %d of %s waited for approval past its limit; ended as expired\n", r.ID, r.Workflow)
 	}
 }

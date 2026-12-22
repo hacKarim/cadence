@@ -8,6 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
+
+	"github.com/hacKarim/cadence/internal/store"
 )
 
 // startScheduler starts `cadence daemon` for the interface, and says how.
@@ -67,6 +70,29 @@ func stopScheduler(pid int) error {
 		return err
 	}
 	return p.Signal(syscall.SIGTERM)
+}
+
+// resumeDetached continues a run that stopped while it waited for a usage
+// limit: `cadence run --resume` in a process of its own, so the continuation
+// does not end with the scheduler, with its output in the data directory.
+func resumeDetached(run store.Run) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(filepath.Join(dataDir(), "resume.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	fmt.Fprintf(logFile, "\n== %s continuing run %d of %s\n", time.Now().Format("2006-01-02 15:04:05"), run.ID, run.Workflow)
+	cmd := exec.Command(exe, "run", "--resume", fmt.Sprint(run.ID), run.WorkflowPath)
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 // approveDetached continues a blocked run for the interface: `cadence

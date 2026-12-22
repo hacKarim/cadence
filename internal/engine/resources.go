@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -25,13 +26,25 @@ func (e *Engine) holdResources(ctx context.Context, st *spec.Step, rs *runState,
 	if len(st.Resources) == 0 {
 		return nil
 	}
-	names := append([]string(nil), st.Resources...)
+	// A name listed twice is taken once: the second take would wait for the first.
+	var names []string
+	for _, n := range st.Resources {
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
 	sort.Strings(names)
 	for i, name := range names {
 		parked := false
 		for {
 			ok, holder, err := e.store.AcquireResource(name, rs.run.ID, st.ID)
 			if err != nil {
+				if parked {
+					e.sem <- struct{}{} // take the slot back: the caller gives it up again
+				}
+				for _, held := range names[:i] {
+					_ = e.store.ReleaseResource(held, rs.run.ID)
+				}
 				return fmt.Errorf("resource %q: %v", name, err)
 			}
 			if ok {

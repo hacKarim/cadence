@@ -202,3 +202,29 @@ func clipAll(lines []string, width int) []string {
 	}
 	return lines
 }
+
+// dueAt formats an instant the reader is waiting for: the time, the day if it
+// is not today, and how far off it is.
+func dueAt(at, now time.Time) string {
+	at = at.Local()
+	out := at.Format("15:04")
+	if y, m, d := now.Local().Date(); !(at.Year() == y && at.Month() == m && at.Day() == d) {
+		out = at.Format("Mon 15:04")
+	}
+	if left := at.Sub(now); left > 0 {
+		return out + " (in " + span(left.Round(time.Second)) + ")"
+	}
+	return out + " (due)"
+}
+
+// continuesLine says what becomes of a run that stopped while it waited for a
+// usage limit.
+func continuesLine(at time.Time, schedulerUp bool, now time.Time) string {
+	if !schedulerUp {
+		return "stopped while waiting on a usage limit that resets " + dueAt(at, now) + ". The scheduler is off: press s to turn it on and it continues this run, or resume it by hand"
+	}
+	if !at.After(now) {
+		return "stopped while waiting on a usage limit; the limit has reset and the scheduler is continuing it (if its workflow file is unchanged)"
+	}
+	return "stopped while waiting on a usage limit; the scheduler continues it after " + dueAt(at, now) + " (if its workflow file is unchanged)"
+}

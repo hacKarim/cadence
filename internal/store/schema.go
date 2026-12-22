@@ -106,6 +106,14 @@ var migrations = []string{
 		pid         INTEGER   NOT NULL,
 		acquired_at TIMESTAMP NOT NULL
 	 );`,
+
+	// When a run that waits for approval stops waiting.
+	`ALTER TABLE runs ADD COLUMN approval_deadline TIMESTAMP;`,
+
+	// An item waiting for a usage limit: the agent session to continue and
+	// when the limit resets, so the wait survives the process that began it.
+	`ALTER TABLE step_items ADD COLUMN session_id TEXT NOT NULL DEFAULT '';
+	 ALTER TABLE step_items ADD COLUMN parked_until TIMESTAMP;`,
 }
 
 func migrationCount() int { return len(migrations) }

@@ -143,6 +143,9 @@ func renderService(goos string, s serviceSpec) string {
 type serviceCommand struct {
 	argv     []string
 	optional bool
+	// retry is for a call that can be refused while the service manager is
+	// still finishing the one before it.
+	retry bool
 }
 
 func startCommands(goos, path string) []serviceCommand {
@@ -150,7 +153,7 @@ func startCommands(goos, path string) []serviceCommand {
 		domain := "gui/" + strconv.Itoa(os.Getuid())
 		return []serviceCommand{
 			{argv: []string{"launchctl", "bootout", domain, path}, optional: true},
-			{argv: []string{"launchctl", "bootstrap", domain, path}},
+			{argv: []string{"launchctl", "bootstrap", domain, path}, retry: true},
 		}
 	}
 	return []serviceCommand{
@@ -169,6 +172,12 @@ func stopCommands(goos, path string) []serviceCommand {
 func runServiceCommands(cmds []serviceCommand, stderr io.Writer) error {
 	for _, c := range cmds {
 		out, err := exec.Command(c.argv[0], c.argv[1:]...).CombinedOutput()
+		// launchctl bootout returns before the old job is gone, and a
+		// bootstrap that arrives too early is refused.
+		for try := 0; err != nil && c.retry && try < 5; try++ {
+			time.Sleep(time.Second)
+			out, err = exec.Command(c.argv[0], c.argv[1:]...).CombinedOutput()
+		}
 		if err != nil && !c.optional {
 			return fmt.Errorf("%s: %v\n%s", strings.Join(c.argv, " "), err, strings.TrimSpace(string(out)))
 		}

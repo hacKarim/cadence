@@ -312,6 +312,7 @@ func (s *Step) UnmarshalYAML(n *yaml.Node) error {
 		Backoff       *Backoff              `yaml:"backoff"`
 		OnItemFailure ItemFailureMode       `yaml:"on_item_failure"`
 		Approval      any                   `yaml:"approval"`
+		ApprovalTTL   string                `yaml:"approval_timeout"`
 		Resources     []string              `yaml:"resources"`
 		Sandbox       *bool                 `yaml:"sandbox"`
 		Cwd           string                `yaml:"cwd"`
@@ -329,6 +330,11 @@ func (s *Step) UnmarshalYAML(n *yaml.Node) error {
 	default:
 		return fmt.Errorf("step %q: approval: must be true or the question to ask, not %v", raw.ID, v)
 	}
+	at, err := parseDur(fmt.Sprintf("step %q: approval_timeout", raw.ID), raw.ApprovalTTL)
+	if err != nil {
+		return err
+	}
+	s.ApprovalTimeout = at
 	s.Resources = raw.Resources
 	s.NoSandbox, s.Cwd = raw.Sandbox != nil && !*raw.Sandbox, strings.TrimSpace(raw.Cwd)
 	t, err := parseDur(fmt.Sprintf("step %q: timeout", raw.ID), raw.Timeout)

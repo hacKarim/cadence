@@ -595,3 +595,59 @@ func TestRunsAreListedByDayWithTheirStartTime(t *testing.T) {
 		t.Errorf("outside day grouping a row must carry its date:\n%s", flat)
 	}
 }
+
+func TestRenderSaysUntilWhenARunWaitsForApproval(t *testing.T) {
+	s := testScreen(140, 40)
+	s.Tree.Run.State = store.StateBlocked
+	by := screenNow.Add(12 * time.Minute)
+	s.Notes = map[int64]store.RunNote{s.Tree.Run.ID: {ApproveBy: &by}}
+	out := Render(s)
+	if !strings.Contains(out, "waits for your approval until 20:12 (in 12m00s)") {
+		t.Errorf("the approval deadline is not shown:\n%s", out)
+	}
+}
+
+func TestRenderShowsARunTheSchedulerWillContinueAsWaiting(t *testing.T) {
+	s := testScreen(170, 40)
+	id := s.Tree.Run.ID
+	s.Tree.Run.State, s.Tree.Run.Error = store.StateFailed, "interrupted: the process running it exited"
+	at := screenNow.Add(2 * time.Hour)
+	s.Notes = map[int64]store.RunNote{id: {ContinuesAt: &at, ContinuedBy: 0}}
+	if got := runState(s.Tree.Run, s.Summaries[id], s.Notes[id]); got != store.StateWaiting {
+		t.Errorf("shown as %s, want waiting", got)
+	}
+	out := Render(s)
+	if !strings.Contains(out, "The scheduler is off") {
+		t.Errorf("with no scheduler up, the reader is not told to turn it on:\n%s", out)
+	}
+	s.Daemons = []store.Daemon{{PID: 1}}
+	out = Render(s)
+	if !strings.Contains(out, "the scheduler continues it after 22:00") || strings.Contains(out, "interrupted: the process") {
+		t.Errorf("the continuation is not shown in place of the interruption:\n%s", out)
+	}
+}
+
+func TestRenderNamesTheRunThatContinuedThisOne(t *testing.T) {
+	s := testScreen(170, 40)
+	s.Notes = map[int64]store.RunNote{s.Tree.Run.ID: {ContinuedBy: 77}}
+	if out := Render(s); !strings.Contains(out, "continued as #77") {
+		t.Errorf("the continuing run is not named:\n%s", out)
+	}
+}
+
+// The steps sit under however many lines the run's header takes, so a click
+// must be placed by the same count that drew them.
+func TestLayoutPlacesTheStepsUnderEveryHeaderLine(t *testing.T) {
+	s := testScreen(140, 40)
+	base := Layout(s).StepRowY
+	until := screenNow.Add(time.Hour)
+	s.Notes = map[int64]store.RunNote{s.Tree.Run.ID: {WaitsUntil: &until}}
+	g := Layout(s)
+	if g.StepRowY != base+1 {
+		t.Fatalf("StepRowY = %d with a usage-limit line, want %d", g.StepRowY, base+1)
+	}
+	rows := strings.Split(Render(s), "\n")
+	if first := s.Tree.Steps[0].StepID; !strings.Contains(rows[g.StepRowY], first) {
+		t.Errorf("row %d, where a click selects the first step, shows %q, not step %q", g.StepRowY, rows[g.StepRowY], first)
+	}
+}

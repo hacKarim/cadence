@@ -44,12 +44,17 @@ func cmdApprove(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
+	reportInterrupted(st, stderr)
 	run, err := st.GetRun(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "run %d not found\n", id)
 		return 1
 	}
 	if run.State != store.StateBlocked {
+		if strings.HasPrefix(run.Error, store.ExpiredNote) {
+			fmt.Fprintf(stderr, "run %d waited for approval past its limit and was ended (%s); the next run of %s picks the work up again\n", id, run.Error, run.Workflow)
+			return 1
+		}
 		fmt.Fprintf(stderr, "run %d is %s, not waiting for approval\n", id, run.State)
 		return 1
 	}

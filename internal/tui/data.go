@@ -166,6 +166,18 @@ type Totals struct {
 	Tokens                            int
 }
 
+// WithNotes counts a run that stopped while parked on a usage limit, and that
+// the scheduler will continue, as waiting and not as failed.
+func (t Totals) WithNotes(runs []store.Run, notes map[int64]store.RunNote) Totals {
+	for _, r := range runs {
+		if notes[r.ID].ContinuesAt != nil && (r.State == store.StateFailed || r.State == store.StateCancelled) {
+			t.Failed--
+			t.Waiting++
+		}
+	}
+	return t
+}
+
 // Sum adds up the run history.
 func Sum(runs []store.Run, sums map[int64]store.RunSummary) Totals {
 	var t Totals

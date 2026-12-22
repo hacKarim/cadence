@@ -526,6 +526,14 @@ func (s *Store) SweepInterrupted() ([]Run, error) {
 			return swept, err
 		}
 		r.State, r.Error = StateFailed, InterruptedNote
+		// A run that was only waiting for a usage limit lost nothing: say
+		// that it will be continued, and from when.
+		var until time.Time
+		if err := s.db.QueryRow(`SELECT i.parked_until FROM step_items i JOIN step_runs sr ON sr.id=i.step_run_id
+			WHERE sr.run_id=? AND i.parked_until IS NOT NULL ORDER BY i.parked_until DESC LIMIT 1`, r.ID).Scan(&until); err == nil {
+			r.Error = InterruptedNote + "; it was waiting for a usage limit, and the scheduler continues it after " + until.Local().Format("Mon 15:04")
+			_, _ = s.db.Exec(`UPDATE runs SET error=? WHERE id=?`, r.Error, r.ID)
+		}
 		swept = append(swept, r)
 	}
 	return swept, nil
@@ -550,6 +558,9 @@ const (
 	OriginBackground     = "background"      // cadence run with no terminal: a script, cron, another program
 	OriginDaemonTerminal = "daemon-terminal" // the scheduler, running in a terminal window
 	OriginDaemonService  = "daemon-service"  // the scheduler, running as a launchd or systemd service
+	// OriginDaemonBackground is the scheduler started detached, with no
+	// terminal and no service manager: whoever started it can stop it.
+	OriginDaemonBackground = "daemon-background"
 )
 
 // Daemon is a scheduler process that announced itself.
@@ -633,6 +644,23 @@ func (s *Store) Approve(runID int64) ([]string, error) {
 	now := time.Now()
 	var steps []string
 	for _, st := range tree.Steps {
+		if st.State == StateBlocked {
+			steps = append(steps, st.StepID)
+		}
+	}
+	// The run is claimed first and only if it still waits, so two answers
+	// given at once (two approvals, or an approval and a rejection or the
+	// expiry) cannot both take effect.
+	res, err := s.db.Exec(`UPDATE runs SET state=?, error=? WHERE id=? AND state='blocked'`, string(StateApproved),
+		"approved "+now.Local().Format("Mon Jan 2 15:04")+": "+strings.Join(steps, ", "), runID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return nil, fmt.Errorf("run %d is no longer waiting for approval", runID)
+	}
+	steps = nil
+	for _, st := range tree.Steps {
 		if st.State != StateBlocked {
 			continue
 		}
@@ -644,16 +672,28 @@ func (s *Store) Approve(runID int64) ([]string, error) {
 		}
 		steps = append(steps, st.StepID)
 	}
-	_, err = s.db.Exec(`UPDATE runs SET state=?, error=? WHERE id=?`, string(StateApproved),
-		"approved "+now.Local().Format("Mon Jan 2 15:04")+": "+strings.Join(steps, ", "), runID)
-	return steps, err
+	return steps, nil
 }
 
 // Approved reports whether a step of a run was approved.
 func (s *Store) Approved(runID int64, stepID string) (bool, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM approvals WHERE run_id=? AND step_id=?`, runID, stepID).Scan(&n)
-	return n > 0, err
+	// The yes was given to the run that stopped at the gate. A run that
+	// continues it, and any run that continues that one, inherits it.
+	for hops := 0; hops < 100; hops++ {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM approvals WHERE run_id=? AND step_id=?`, runID, stepID).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+		var from *int64
+		if err := s.db.QueryRow(`SELECT resumed_from FROM runs WHERE id=?`, runID).Scan(&from); err != nil || from == nil {
+			return false, nil
+		}
+		runID = *from
+	}
+	return false, nil
 }
 
 // Reject ends a blocked run with a person's no. Nothing continues from it.
@@ -666,12 +706,169 @@ func (s *Store) Reject(runID int64) error {
 		return fmt.Errorf("run %d is %s, not waiting for approval", runID, r.State)
 	}
 	now := time.Now()
-	if _, err := s.db.Exec(`UPDATE step_runs SET state='cancelled', ended_at=? WHERE run_id=? AND state IN ('blocked','pending')`, now, runID); err != nil {
+	res, err := s.db.Exec(`UPDATE runs SET state='cancelled', ended_at=?, error=? WHERE id=? AND state='blocked'`, now,
+		"rejected "+now.Local().Format("Mon Jan 2 15:04"), runID)
+	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE runs SET state='cancelled', ended_at=?, error=? WHERE id=?`, now,
-		"rejected "+now.Local().Format("Mon Jan 2 15:04"), runID)
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("run %d is no longer waiting for approval", runID)
+	}
+	_, err = s.db.Exec(`UPDATE step_runs SET state='cancelled', ended_at=? WHERE run_id=? AND state IN ('blocked','pending')`, now, runID)
 	return err
+}
+
+// MarkParked records that an item waits for a usage limit until the given
+// instant, and the agent session it should continue afterwards. The record
+// outlives the process, so a run cut short while it waited can be picked up
+// where it stopped.
+func (s *Store) MarkParked(itemID int64, session string, until time.Time) error {
+	_, err := s.db.Exec(`UPDATE step_items SET session_id=?, parked_until=? WHERE id=?`, session, until, itemID)
+	return err
+}
+
+// ClearParked records that an item's wait is over.
+func (s *Store) ClearParked(itemID int64) error {
+	_, err := s.db.Exec(`UPDATE step_items SET parked_until=NULL WHERE id=?`, itemID)
+	return err
+}
+
+// ParkedItem is what a run left behind for an item that was waiting for a
+// usage limit when the run stopped.
+type ParkedItem struct {
+	Session string
+	JailDir string
+	Until   time.Time
+}
+
+// ParkedItem returns the waiting item a run left for a step and index, or nil.
+func (s *Store) ParkedItem(runID int64, stepID string, index int) (*ParkedItem, error) {
+	var p ParkedItem
+	err := s.db.QueryRow(`SELECT i.session_id, i.jail_dir, i.parked_until FROM step_items i
+		JOIN step_runs sr ON sr.id = i.step_run_id
+		WHERE sr.run_id=? AND sr.step_id=? AND i.idx=? AND i.parked_until IS NOT NULL
+		ORDER BY i.id DESC LIMIT 1`, runID, stepID, index).Scan(&p.Session, &p.JailDir, &p.Until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ParkedRun is a run that stopped while it waited for a usage limit.
+type ParkedRun struct {
+	Run
+	// Until is when the last of its waits ends.
+	Until time.Time
+}
+
+// ParkedRuns lists the runs that stopped while waiting for a usage limit and
+// that nothing has continued yet. A run counts when its process died, or when
+// it was cancelled together with the scheduler that was running it: a run
+// someone stopped by hand in a terminal is theirs to resume.
+func (s *Store) ParkedRuns() ([]ParkedRun, error) {
+	rows, err := s.db.Query(`SELECT r.id FROM runs r
+		JOIN step_runs sr ON sr.run_id = r.id
+		JOIN step_items i ON i.step_run_id = sr.id
+		WHERE i.parked_until IS NOT NULL
+		  AND ((r.state='failed' AND r.error LIKE ?) OR (r.state='cancelled' AND r.origin LIKE 'daemon%'))
+		  AND NOT EXISTS (SELECT 1 FROM runs n WHERE n.resumed_from = r.id)
+		GROUP BY r.id ORDER BY r.id`, InterruptedNote+"%")
+	if err != nil {
+		return nil, err
+	}
+	type hit struct{ id int64 }
+	var hits []hit
+	for rows.Next() {
+		var h hit
+		if err := rows.Scan(&h.id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		hits = append(hits, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out []ParkedRun
+	for _, h := range hits {
+		r, err := s.GetRun(h.id)
+		if err != nil {
+			return out, err
+		}
+		var until time.Time
+		if err := s.db.QueryRow(`SELECT i.parked_until FROM step_items i JOIN step_runs sr ON sr.id=i.step_run_id
+			WHERE sr.run_id=? AND i.parked_until IS NOT NULL ORDER BY i.parked_until DESC LIMIT 1`, h.id).Scan(&until); err != nil {
+			return out, err
+		}
+		out = append(out, ParkedRun{Run: *r, Until: until})
+	}
+	return out, nil
+}
+
+// ExpiredNote starts the error of a run whose approval nobody gave in time.
+const ExpiredNote = "approval expired"
+
+// SetApprovalDeadline records when a blocked run stops waiting.
+func (s *Store) SetApprovalDeadline(runID int64, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE runs SET approval_deadline=? WHERE id=?`, at, runID)
+	return err
+}
+
+// ApprovalDeadline returns when a blocked run stops waiting, or nil when it
+// waits for ever.
+func (s *Store) ApprovalDeadline(runID int64) (*time.Time, error) {
+	var at *time.Time
+	err := s.db.QueryRow(`SELECT approval_deadline FROM runs WHERE id=?`, runID).Scan(&at)
+	return at, err
+}
+
+// ExpireBlocked ends the runs that have waited for approval past their
+// deadline, and returns them. Such a run is closed as cancelled with a note
+// starting with ExpiredNote: nothing continues from it, and the schedule of
+// its workflow is free again.
+func (s *Store) ExpireBlocked(now time.Time) ([]Run, error) {
+	rows, err := s.db.Query(`SELECT id, approval_deadline FROM runs WHERE state='blocked' AND approval_deadline IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	var due []int64
+	for rows.Next() {
+		var id int64
+		var at time.Time
+		if err := rows.Scan(&id, &at); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !at.After(now) {
+			due = append(due, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var expired []Run
+	for _, id := range due {
+		if _, err := s.db.Exec(`UPDATE step_runs SET state='cancelled', ended_at=? WHERE run_id=? AND state IN ('blocked','pending')`, now, id); err != nil {
+			return expired, err
+		}
+		res, err := s.db.Exec(`UPDATE runs SET state='cancelled', ended_at=?, error=? WHERE id=? AND state='blocked'`, now,
+			ExpiredNote+" "+now.Local().Format("Mon Jan 2 15:04")+": nobody approved it in time", id)
+		if err != nil {
+			return expired, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			continue // approved or rejected in the meantime
+		}
+		if r, err := s.GetRun(id); err == nil {
+			expired = append(expired, *r)
+		}
+	}
+	return expired, nil
 }
 
 // BlockedRun returns the newest run of a workflow that waits for approval,
@@ -700,30 +897,117 @@ type ResourceHolder struct {
 // AcquireResource takes a named resource for a step, or reports who holds
 // it. A resource left held by a process that no longer exists is taken over.
 func (s *Store) AcquireResource(name string, runID int64, stepID string) (bool, ResourceHolder, error) {
-	tx, err := s.db.Begin()
+	// Each step is one statement that either takes the lock or does not, so
+	// two processes asking at the same moment cannot both win, and neither
+	// holds a read open while it waits to write: a transaction that reads
+	// and then writes is refused outright by SQLite when another writer got
+	// in between, which failed a step that should only have waited.
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO resource_locks (name, run_id, step_id, pid, acquired_at) VALUES (?,?,?,?,?)`,
+		name, runID, stepID, os.Getpid(), time.Now())
 	if err != nil {
 		return false, ResourceHolder{}, err
 	}
-	defer tx.Rollback()
+	if n, _ := res.RowsAffected(); n == 1 {
+		return true, ResourceHolder{}, nil
+	}
 	var h ResourceHolder
-	err = tx.QueryRow(`SELECT run_id, step_id, pid, acquired_at FROM resource_locks WHERE name=?`, name).
+	err = s.db.QueryRow(`SELECT run_id, step_id, pid, acquired_at FROM resource_locks WHERE name=?`, name).
 		Scan(&h.RunID, &h.StepID, &h.PID, &h.Since)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		return false, h, nil // released a moment ago; the caller asks again
 	case err != nil:
 		return false, h, err
 	case !s.holderGone(h.PID, h.Since):
 		return false, h, nil
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO resource_locks (name, run_id, step_id, pid, acquired_at) VALUES (?,?,?,?,?)`,
-		name, runID, stepID, os.Getpid(), time.Now()); err != nil {
+	// The holder died. Take its lock over, unless someone else just did.
+	res, err = s.db.Exec(`UPDATE resource_locks SET run_id=?, step_id=?, pid=?, acquired_at=? WHERE name=? AND run_id=? AND pid=?`,
+		runID, stepID, os.Getpid(), time.Now(), name, h.RunID, h.PID)
+	if err != nil {
 		return false, h, err
 	}
-	return true, ResourceHolder{}, tx.Commit()
+	n, _ := res.RowsAffected()
+	return n == 1, h, nil
 }
 
 // ReleaseResource gives a named resource back, if this run holds it.
 func (s *Store) ReleaseResource(name string, runID int64) error {
 	_, err := s.db.Exec(`DELETE FROM resource_locks WHERE name=? AND run_id=?`, name, runID)
 	return err
+}
+
+// RunNote is what a reader needs to know about a run beyond its state: until
+// when it waits, and what continues it.
+type RunNote struct {
+	ApproveBy   *time.Time // a run waiting for approval is ended after this
+	WaitsUntil  *time.Time // a live run is parked on a usage limit until this
+	ContinuesAt *time.Time // a run that stopped while parked; the scheduler continues it after this
+	ContinuedBy int64      // the latest run that continued this one, 0 for none
+}
+
+// RunNotes returns the notes of the runs that have any. A run that stopped
+// while parked longer than maxAge ago is not reported as to be continued.
+func (s *Store) RunNotes(now time.Time, maxAge time.Duration) (map[int64]RunNote, error) {
+	out := map[int64]RunNote{}
+	times := func(query string, set func(n *RunNote, at time.Time)) error {
+		rows, err := s.db.Query(query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var at time.Time
+			if err := rows.Scan(&id, &at); err != nil {
+				return err
+			}
+			n := out[id]
+			set(&n, at)
+			out[id] = n
+		}
+		return rows.Err()
+	}
+	if err := times(`SELECT id, approval_deadline FROM runs WHERE state='blocked' AND approval_deadline IS NOT NULL`,
+		func(n *RunNote, at time.Time) { n.ApproveBy = &at }); err != nil {
+		return nil, err
+	}
+	if err := times(`SELECT sr.run_id, i.parked_until FROM step_items i
+		JOIN step_runs sr ON sr.id = i.step_run_id JOIN runs r ON r.id = sr.run_id
+		WHERE r.state='running' AND i.state='waiting' AND i.parked_until IS NOT NULL`,
+		func(n *RunNote, at time.Time) {
+			if n.WaitsUntil == nil || at.After(*n.WaitsUntil) {
+				n.WaitsUntil = &at
+			}
+		}); err != nil {
+		return nil, err
+	}
+	parked, err := s.ParkedRuns()
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range parked {
+		if now.Sub(p.StartedAt) > maxAge {
+			continue
+		}
+		n := out[p.ID]
+		until := p.Until
+		n.ContinuesAt = &until
+		out[p.ID] = n
+	}
+	rows, err := s.db.Query(`SELECT resumed_from, max(id) FROM runs WHERE resumed_from IS NOT NULL GROUP BY resumed_from`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var from, by int64
+		if err := rows.Scan(&from, &by); err != nil {
+			return nil, err
+		}
+		n := out[from]
+		n.ContinuedBy = by
+		out[from] = n
+	}
+	return out, rows.Err()
 }

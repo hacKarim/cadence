@@ -24,6 +24,7 @@ type Model struct {
 
 	runs  []store.Run
 	sums  map[int64]store.RunSummary
+	notes map[int64]store.RunNote
 	defs  []Definition
 	rows  []Row
 	flows []Workflow
@@ -120,6 +121,7 @@ type loadedMsg struct {
 	daemons []store.Daemon
 	runs    []store.Run
 	sums    map[int64]store.RunSummary
+	notes   map[int64]store.RunNote
 	defs    []Definition
 	err     error
 }
@@ -135,6 +137,7 @@ func (m Model) reload() tea.Msg {
 	// A run whose process died is closed here, so the list never shows work
 	// in progress that nothing is doing. An error only means it is not known.
 	_, _ = m.st.SweepInterrupted()
+	_, _ = m.st.ExpireBlocked(time.Now())
 	runs, err := m.st.ListRuns("", 500)
 	if err != nil {
 		return loadedMsg{err: err}
@@ -147,8 +150,9 @@ func (m Model) reload() tea.Msg {
 	if m.dir != "" {
 		defs = LoadDefinitions(m.dir)
 	}
-	daemons, _ := m.st.Daemons() // absent is the honest reading of an error here
-	return loadedMsg{runs: runs, sums: sums, defs: defs, daemons: daemons}
+	daemons, _ := m.st.Daemons()                          // absent is the honest reading of an error here
+	notes, _ := m.st.RunNotes(time.Now(), 7*24*time.Hour) // without them the list is still right, only less precise
+	return loadedMsg{runs: runs, sums: sums, notes: notes, defs: defs, daemons: daemons}
 }
 
 func (m Model) loadTree() tea.Cmd {
@@ -174,7 +178,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case loadedMsg:
 		m.err = msg.err
 		if msg.err == nil {
-			m.runs, m.sums, m.defs, m.daemons = msg.runs, msg.sums, msg.defs, msg.daemons
+			m.runs, m.sums, m.notes, m.defs, m.daemons = msg.runs, msg.sums, msg.notes, msg.defs, msg.daemons
 			m.rebuild()
 		}
 		return m, m.loadTree()
@@ -635,12 +639,12 @@ func (m *Model) paneLines(pane Pane, step store.StepRun, width int) []string {
 func (m Model) screen() Screen {
 	return Screen{
 		Width: m.width, Height: m.height, View: m.view, ShowHelp: m.showHelp,
-		Rows: m.rows, RowSel: m.rowSel(), Summaries: m.sums,
+		Rows: m.rows, RowSel: m.rowSel(), Summaries: m.sums, Notes: m.notes,
 		Tree: m.tree, StepSel: m.stepSel, Pane: m.currentPane(), Daemons: m.daemons, Output: m.output, OutScroll: m.outScroll, Focus: m.focus,
 		Filter: m.filter, Group: m.group, Search: m.search, Searching: m.searching,
 		Workflows: m.flows, WfSel: m.wfSel(),
 		Prompt: m.prompt(), Notice: m.notice, NeedsYou: m.needsYou(),
-		Totals:  Sum(m.runs, m.sums),
+		Totals:  Sum(m.runs, m.sums).WithNotes(m.runs, m.notes),
 		Backend: m.backend, Enforced: m.enforced, Now: time.Now(), Err: m.err,
 	}
 }
@@ -751,6 +755,9 @@ func (m Model) prompt() string {
 	case "reject":
 		return fmt.Sprintf("Reject run %d? Nothing will continue from it.", m.confirmRun)
 	case "stop":
+		if len(m.daemons) == 0 {
+			return "The scheduler has stopped by itself."
+		}
 		q := fmt.Sprintf("Stop the scheduler (pid %d)?", m.daemons[0].PID)
 		active := 0
 		for _, r := range m.runs {

@@ -432,8 +432,18 @@ cover a weekly one: a limit that resets in three days fails the run, with a
 message that says so, instead of holding it open for three days. Raise
 `max_wait` if that is what you want.
 
-The wait happens inside the running process. If that process is killed while
-parked, the run is recorded as interrupted and `--resume` picks it up.
+The wait happens inside the running process, and it survives that process.
+When an item is parked, the session and the reset time are written to the
+database. If the process dies while parked (a crash, a reboot, a closed
+terminal), the run is recorded as interrupted, and the scheduler continues it
+by itself once the reset has passed: it starts `cadence run --resume <id>`,
+which continues the same agent session in the same working folder. Its output
+goes to `~/.cadence/resume.log`. The scheduler has to be running for this;
+without it, `cadence run --resume <id> <wf>` by hand does the same thing.
+
+The scheduler leaves a parked run alone when you cancelled it yourself, when
+the workflow file changed or disappeared since, or when the run is more than
+seven days old.
 
 ### Running a step outside the sandbox
 
@@ -481,6 +491,22 @@ asking. While a run of a workflow waits, the scheduler does not start another
 run of it: the same question is not asked twice. Approving is refused if the
 workflow file changed since the run stopped, because what would run is no
 longer what you were asked about.
+
+A question nobody saw should not hold the workflow up for ever. With
+`approval_timeout` the run waits that long and is then ended as expired, which
+frees the schedule; without it the run waits until you answer:
+
+```yaml
+- id: send
+  approval: "Send these replies?"
+  approval_timeout: 30m
+  run: ./send.sh
+```
+
+An expired run is closed as `cancelled` with a note starting `approval
+expired`, and can no longer be approved. Every step is told its run through
+`CADENCE_RUN_ID` and `CADENCE_WORKFLOW`, so a step that keeps its own records
+can find out later what became of the run that made them.
 
 ### Shared resources
 
@@ -541,9 +567,9 @@ have to ask.
   Agent steps are granted the keychain directory, and every step inherits
   `USER`, so a subscription login works inside a `sandbox-exec` jail. On a
   machine where it does not, put an API key in the step's `env:`.
-- **A usage-limit wait does not outlive its process.** A parked run resumes
-  on its own only while the `cadence` process that parked it is alive. After
-  a crash or reboot it is marked interrupted and needs `--resume`.
+- **A usage-limit wait outlives its process only with the scheduler on.**
+  A parked run whose process died is continued by the scheduler after the
+  reset. With the scheduler off it stays interrupted until `--resume`.
 - **The machine has to be awake.** Neither the daemon nor a parked run wakes
   a sleeping laptop; a wait that ends during sleep is noticed on wake.
 - **Agent steps are granted their CLI's own configuration and temp

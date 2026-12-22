@@ -27,10 +27,13 @@ func runOrigin() string {
 
 // daemonOrigin is how the scheduler is being run. launchd and systemd both
 // mark the processes they start; a scheduler with no terminal and no such
-// mark was put in the background some other way, which reads the same.
+// mark was started detached, and can be stopped by whoever started it.
 func daemonOrigin() string {
-	if os.Getenv("XPC_SERVICE_NAME") == serviceLabel || os.Getenv("INVOCATION_ID") != "" || !onTerminal() {
+	if os.Getenv("XPC_SERVICE_NAME") == serviceLabel || os.Getenv("INVOCATION_ID") != "" {
 		return store.OriginDaemonService
+	}
+	if !onTerminal() {
+		return store.OriginDaemonBackground
 	}
 	return store.OriginDaemonTerminal
 }
