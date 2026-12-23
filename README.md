@@ -53,8 +53,17 @@ the first, publish with a script.
 ### Keep a human in the loop where it matters
 
 Mark a step `approval` and the run stops there until you answer, from the
-command line or the interface. Everything before it has already run; nothing
-after it does without you.
+command line, the interface or the macOS menu bar. Everything before it has
+already run; nothing after it does without you.
+
+### Watch it from the macOS menu bar
+
+CadenceBar (`contrib/menubar`) runs the scheduler from the menu bar, as a
+metronome that shows what cadence is doing: it ticks while a workflow runs,
+turns orange with a count when runs wait for your approval, red when one
+failed, blue while one is parked on a usage limit. Its menu approves or rejects
+waiting runs, lists when each workflow fires next, and opens the interface on
+any run. Quit it and nothing is scheduled.
 
 ## How it compares
 
@@ -145,6 +154,16 @@ cadence                       # open the interface
 To run it on its schedule, put the file in `~/.cadence/workflows/` and start
 the scheduler with `cadence daemon`, or press `s` in the interface.
 
+On macOS you can run the scheduler from the menu bar instead (needs the Xcode
+command line tools for `swiftc`):
+
+```bash
+contrib/menubar/build.sh            # builds and installs ~/Applications/CadenceBar.app
+open ~/Applications/CadenceBar.app
+```
+
+Details in [contrib/menubar/README.md](contrib/menubar/README.md).
+
 ## How it works
 
 Each part below is covered in full in the [reference](docs/reference.md).
@@ -234,10 +253,12 @@ Not yet. It manages the agents it launches.
 
 ```
 cadence                            the interface
+cadence tui [run-id]               the interface, opened on one run
 cadence run <workflow.yaml>        run now
 cadence run <wf> --resume <id>     continue a failed or interrupted run
 cadence validate <workflow.yaml>   parse and check without running
 cadence runs [workflow]            recent runs
+cadence next                       when each scheduled workflow fires next
 cadence logs <run-id> [step]       what a run produced
 cadence approve|reject <run-id>    answer a run that stopped for approval
 cadence daemon [--dir DIR]         the scheduler, in this terminal
