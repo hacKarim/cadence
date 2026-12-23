@@ -272,6 +272,7 @@ cadence run <wf> --resume <id>     continue a failed or interrupted run
 cadence run <wf> --force           ignore cached results
 cadence validate <workflow.yaml>   parse and check without running
 cadence runs [workflow]            recent runs
+cadence next [--dir DIR]           when each scheduled workflow fires next (tab-separated)
 cadence logs <run-id> [step]       what a run produced
 cadence tui [run-id]               the interface, opened on one run
 cadence approve <run-id>           continue a run that stopped for approval

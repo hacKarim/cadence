@@ -21,6 +21,7 @@ usage:
   cadence run <workflow.yaml> [--resume <run-id>] [--force] [--max-parallel N]
   cadence validate <workflow.yaml>
   cadence runs [workflow]
+  cadence next [--dir DIR]     when each scheduled workflow fires next
   cadence approve <run-id>     continue a run that stopped for your approval
   cadence reject <run-id>      end it instead
   cadence logs <run-id> [step]
@@ -46,6 +47,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdRun(args[1:], stdout, stderr)
 	case "validate":
 		return cmdValidate(args[1:], stdout, stderr)
+	case "next":
+		return cmdNext(args[1:], stdout, stderr)
 	case "runs":
 		return cmdRuns(args[1:], stdout, stderr)
 	case "approve":

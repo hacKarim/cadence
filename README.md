@@ -258,6 +258,7 @@ cadence run <workflow.yaml>        run now
 cadence run <wf> --resume <id>     continue a failed or interrupted run
 cadence validate <workflow.yaml>   parse and check without running
 cadence runs [workflow]            recent runs
+cadence next                       when each scheduled workflow fires next
 cadence logs <run-id> [step]       what a run produced
 cadence approve|reject <run-id>    answer a run that stopped for approval
 cadence daemon [--dir DIR]         the scheduler, in this terminal

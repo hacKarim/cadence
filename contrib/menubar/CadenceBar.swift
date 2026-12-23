@@ -58,12 +58,18 @@ struct Run {
     let started: String
 }
 
-/// Parses `cadence runs`: "13    ig-jeu    blocked    33.8s    2026-12-23 00:36".
+/// Parses `cadence runs`: "13    ig-jeu    blocked    33.8s    2026-12-23 00:36". The duration column is blank
+/// while a run is going or waiting, so the start time is read from the last two fields when they look like one.
 func parseRuns(_ text: String) -> [Run] {
     text.split(separator: "\n").compactMap { line in
         let f = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-        guard f.count >= 4, let id = Int(f[0]) else { return nil }
-        let started = f.count >= 6 ? f[f.count - 2] + " " + f[f.count - 1] : ""
+        guard f.count >= 3, let id = Int(f[0]) else { return nil }
+        var started = ""
+        if f.count >= 5,
+           f[f.count - 2].range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+           f[f.count - 1].range(of: #"^\d{1,2}:\d{2}(:\d{2})?$"#, options: .regularExpression) != nil {
+            started = f[f.count - 2] + " " + f[f.count - 1]
+        }
         return Run(id: id, workflow: f[1], status: f[2], started: started)
     }
 }
@@ -74,69 +80,18 @@ struct Schedule {
     let next: Date?
 }
 
-/// Reads name, description, schedule and timezone from each workflow file (a light scan, not a full YAML parse).
+/// When each scheduled workflow fires next, from `cadence next`: cadence's own schedule parser, so every syntax the
+/// daemon accepts (names, ranges, descriptors, time zones) is read the same way here.
 func readSchedules() -> [Schedule] {
-    let files = (try? FileManager.default.contentsOfDirectory(atPath: workflowsDir)) ?? []
-    var out: [Schedule] = []
-    for f in files.sorted() where f.hasSuffix(".yaml") || f.hasSuffix(".yml") {
-        guard let text = try? String(contentsOfFile: workflowsDir + "/" + f, encoding: .utf8) else { continue }
-        func top(_ key: String) -> String? {
-            for line in text.split(separator: "\n") where line.hasPrefix(key + ":") {
-                var v = line.dropFirst(key.count + 1).trimmingCharacters(in: .whitespaces)
-                if let hash = v.range(of: " #") { v = String(v[..<hash.lowerBound]).trimmingCharacters(in: .whitespaces) }
-                return v.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            }
-            return nil
+    let iso = ISO8601DateFormatter()
+    return cadence(["next"]).output.split(separator: "\n").compactMap { line in
+        let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard f.count >= 2 else { return nil }
+        if f[0] == "error" {
+            return Schedule(workflow: f[1], description: f.count > 2 ? f[2] : "", next: nil)
         }
-        guard let spec = top("schedule"), !spec.isEmpty else { continue }
-        let tz = top("timezone").flatMap { TimeZone(identifier: $0) } ?? .current
-        out.append(Schedule(workflow: top("name") ?? f, description: top("description") ?? "",
-                            next: nextFire(spec, tz: tz)))
+        return Schedule(workflow: f[1], description: f.count > 2 ? f[2] : "", next: iso.date(from: f[0]))
     }
-    return out.sorted { ($0.next ?? .distantFuture) < ($1.next ?? .distantFuture) }
-}
-
-/// Next time a six-field cron spec (sec min hour dom month dow) fires. Supports numbers, *, lists, ranges and steps.
-func nextFire(_ spec: String, tz: TimeZone, from: Date = Date()) -> Date? {
-    let parts = spec.split(separator: " ").map(String.init)
-    guard parts.count == 6 else { return nil }
-    func set(_ s: String, _ lo: Int, _ hi: Int) -> Set<Int>? {
-        var r = Set<Int>()
-        for item in s.split(separator: ",").map(String.init) {
-            var base = item, step = 1
-            if let slash = item.firstIndex(of: "/") {
-                base = String(item[..<slash]); step = Int(item[item.index(after: slash)...]) ?? 1
-            }
-            var a = lo, b = hi
-            if base != "*" {
-                let ab = base.split(separator: "-").compactMap { Int($0) }
-                guard !ab.isEmpty else { return nil }
-                a = ab[0]; b = ab.count > 1 ? ab[1] : (item.contains("/") ? hi : ab[0])
-            }
-            for v in stride(from: a, through: b, by: max(step, 1)) { r.insert(v == 7 && hi == 6 ? 0 : v) }
-        }
-        return r
-    }
-    guard let sec = set(parts[0], 0, 59), let min = set(parts[1], 0, 59), let hour = set(parts[2], 0, 23),
-          let dom = set(parts[3], 1, 31), let mon = set(parts[4], 1, 12), let dow = set(parts[5], 0, 6) else { return nil }
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = tz
-    var t = cal.date(bySetting: .nanosecond, value: 0, of: from.addingTimeInterval(1)) ?? from
-    // Walk minute by minute (at most ~1 year); cadence specs here fire on whole minutes or seconds lists.
-    let limit = from.addingTimeInterval(366 * 24 * 3600)
-    t = cal.date(from: cal.dateComponents([.year, .month, .day, .hour, .minute], from: t)) ?? t
-    while t < limit {
-        let c = cal.dateComponents([.month, .day, .hour, .minute, .weekday], from: t)
-        if mon.contains(c.month!) && dom.contains(c.day!) && dow.contains(c.weekday! - 1)
-            && hour.contains(c.hour!) && min.contains(c.minute!) {
-            for s in sec.sorted() {
-                let d = t.addingTimeInterval(TimeInterval(s))
-                if d > from { return d }
-            }
-        }
-        t = t.addingTimeInterval(60)
-    }
-    return nil
 }
 
 // MARK: - App
@@ -147,6 +102,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var daemon: Process?
     var runs: [Run] = []
     var schedules: [Schedule] = []
+    var schedulesAt = Date.distantPast
     var notified = Set<Int>()
     var busy: [Int: String] = [:]          // run id -> "approving" / "rejecting"
     var timer: Timer?
@@ -165,8 +121,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Runs blocked before the app started are already known: notify only for new ones.
         let first = parseRuns(cadence(["runs"]).output)
         notified = Set(first.filter { $0.status == "blocked" }.map(\.id))
-        if defaults.object(forKey: "lastSeenFailure") == nil {      // old failures are not news
-            defaults.set(first.filter { $0.status == "failed" }.map(\.id).max() ?? 0, forKey: "lastSeenFailure")
+        if defaults.object(forKey: "seenFailures") == nil {         // old failures are not news
+            seenFailures = Set(first.filter { $0.status == "failed" }.map(\.id))
         }
         if schedulingOn { startDaemon() }
         refresh()
@@ -228,11 +184,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         render()
     }
 
-    func stopDaemon() {
+    /// SIGTERM, then up to `grace` seconds for cadence to stop, then SIGKILL. A step cut short this way is marked
+    /// interrupted by cadence and picked up by its next run; the app never hangs on quit or logout.
+    func stopDaemon(grace: TimeInterval = 5) {
         guard let p = daemon, p.isRunning else { daemon = nil; return }
         daemon = nil
-        p.terminate()       // SIGTERM: cadence stops between steps
-        p.waitUntilExit()
+        p.terminate()
+        let deadline = Date().addingTimeInterval(grace)
+        while p.isRunning && Date() < deadline { usleep(100_000) }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
         render()
     }
 
@@ -254,12 +214,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refresh() {
         queue.async {
             let r = parseRuns(cadence(["runs"]).output)
-            let s = readSchedules()
+            let fresh = Date().timeIntervalSince(self.schedulesAt) < 30
+            let s = fresh ? nil : readSchedules()
             DispatchQueue.main.async {
                 self.runs = r
-                self.schedules = s
-                let seen = self.defaults.integer(forKey: "lastSeenFailure")
-                for run in r where run.status == "failed" && run.id > seen && !self.notified.contains(run.id) {
+                if let s { self.schedules = s; self.schedulesAt = Date() }
+                let seen = self.seenFailures
+                for run in r where run.status == "failed" && !seen.contains(run.id) && !self.notified.contains(run.id) {
                     self.notified.insert(run.id)
                     self.notify("\(run.workflow) failed", "Run \(run.id) failed. Open the cadence menu for details.")
                 }
@@ -276,10 +237,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var running: [Run] { runs.filter { $0.status == "running" || $0.status == "pending" || $0.status == "ready" } }
     /// Parked on a usage limit: will resume by itself.
     var limited: [Run] { runs.filter { $0.status == "waiting" } }
-    /// Failed runs the user has not seen yet (opening the menu marks them seen).
+    /// Failed runs the user has not seen yet (opening the menu marks them seen). A rejected run is "cancelled",
+    /// which is the user's own answer, not a failure. Seen is kept per run id: runs do not fail in id order.
+    var seenFailures: Set<Int> {
+        get { Set((defaults.array(forKey: "seenFailures") as? [Int]) ?? []) }
+        // A plain [Int]: UserDefaults throws on an ArraySlice, and AppKit would swallow that exception.
+        set { defaults.set(Array(Array(newValue).sorted().suffix(500)), forKey: "seenFailures") }
+    }
     var unseenFailures: [Run] {
-        let seen = defaults.integer(forKey: "lastSeenFailure")
-        return runs.filter { ($0.status == "failed" || $0.status == "cancelled") && $0.id > seen }
+        let seen = seenFailures
+        return runs.filter { $0.status == "failed" && !seen.contains($0.id) }
     }
 
     var swing = 0                 // animation frame while something runs
@@ -348,8 +315,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         // Opening the menu counts as seeing the failures: the red mark clears.
-        if let maxFailed = unseenFailures.map(\.id).max() {
-            defaults.set(maxFailed, forKey: "lastSeenFailure")
+        let unseen = unseenFailures.map(\.id)
+        if !unseen.isEmpty {
+            seenFailures = seenFailures.union(unseen)
             DispatchQueue.main.async { self.render() }
         }
     }
@@ -465,25 +433,74 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func reject(_ sender: NSMenuItem) {
-        guard let run = runs.first(where: { $0.id == sender.tag }) else { return }
-        answer(sender.tag, "reject", "rejecting", run.workflow)
+        let id = sender.tag
+        guard let run = runs.first(where: { $0.id == id }) else { return }
+        let a = NSAlert()
+        a.messageText = "Reject \(run.workflow) #\(id)?"
+        a.informativeText = "The run ends here and nothing continues from it. This cannot be undone."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Reject"); a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        answer(id, "reject", "rejecting", run.workflow)
     }
 
+    /// Runs `cadence approve|reject` as its own process. `approve` records the yes and then runs the rest of the
+    /// workflow in that same process, which can take a long time: nothing waits on it, and the icon keeps showing
+    /// the continued run like any other. Its output goes to ~/.cadence/approve.log.
     func answer(_ id: Int, _ verb: String, _ state: String, _ workflow: String) {
         busy[id] = state
         render()
-        queue.async {
-            let r = cadence([verb, String(id)])
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: cadenceBinary())
+        p.arguments = [verb, String(id)]
+        p.environment = toolEnv()
+        p.currentDirectoryURL = URL(fileURLWithPath: home)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        var collected = Data()
+        let lock = NSLock()
+        out.fileHandleForReading.readabilityHandler = { h in
+            let d = h.availableData
+            lock.lock(); collected.append(d); lock.unlock()
+        }
+        p.terminationHandler = { [weak self] proc in
+            out.fileHandleForReading.readabilityHandler = nil
+            lock.lock(); collected.append(out.fileHandleForReading.readDataToEndOfFile()); let text = String(decoding: collected, as: UTF8.self); lock.unlock()
+            if let log = FileHandle(forWritingAtPath: cadenceDir + "/approve.log") ?? {
+                FileManager.default.createFile(atPath: cadenceDir + "/approve.log", contents: nil)
+                return FileHandle(forWritingAtPath: cadenceDir + "/approve.log") }() {
+                log.seekToEndOfFile()
+                log.write("--- CadenceBar: cadence \(verb) \(id), \(Date()) ---\n\(text)\n".data(using: .utf8)!)
+                try? log.close()
+            }
             DispatchQueue.main.async {
+                guard let self else { return }
                 self.busy[id] = nil
-                let ok = r.status == 0
-                self.notify("\(workflow) #\(id): \(ok ? verb + "d" : verb + " failed")",
-                            String(r.output.suffix(180)).trimmingCharacters(in: .whitespacesAndNewlines))
-                if !ok { self.showText("cadence \(verb) \(id)", r.output) }
+                let recorded = verb == "approve"
+                    ? text.contains("approved ")              // "approved <steps> of run N; continuing"
+                    : proc.terminationStatus == 0
+                if !recorded {
+                    self.notify("\(workflow) #\(id): \(verb) failed", self.oneLine(String(text.suffix(160))))
+                    self.showText("cadence \(verb) \(id)", text)
+                } else if verb == "approve" {
+                    let ended = text.range(of: #"run \d+ (succeeded|failed|blocked|cancelled)"#, options: .regularExpression)
+                        .map { String(text[$0]) } ?? "ended"
+                    self.notify("\(workflow) #\(id) approved", "The continued \(ended).")
+                } else {
+                    self.notify("\(workflow) #\(id) rejected", "Nothing continues from it.")
+                }
                 self.refresh()
             }
         }
+        do { try p.run() } catch {
+            busy[id] = nil
+            alert("Could not start cadence \(verb)", "\(error)")
+        }
     }
+
+    func oneLine(_ s: String) -> String { s.split(whereSeparator: \.isNewline).joined(separator: " ") }
 
     @objc func details(_ sender: NSMenuItem) { launchTUI(run: sender.tag) }
 
