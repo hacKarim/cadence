@@ -14,9 +14,15 @@ let home = FileManager.default.homeDirectoryForCurrentUser.path
 let cadenceDir = home + "/.cadence"
 let workflowsDir = cadenceDir + "/workflows"
 let daemonLog = cadenceDir + "/daemon.log"
-/// Folder opened by "Open ready folder" (set CADENCEBAR_READY to change it).
-let readyDir = ProcessInfo.processInfo.environment["CADENCEBAR_READY"]
-    ?? home + "/Code/instagram-harness/video/missions/instagram-reels/ready"
+/// Optional folder behind "Open ready folder", where your workflows leave their results: the CADENCEBAR_READY
+/// environment variable, or `defaults write com.cadence.menubar ReadyFolder <path>` (an app opened from Finder
+/// does not see your shell's variables). With neither, the item is not shown.
+let readyDir: String? = {
+    let raw = ProcessInfo.processInfo.environment["CADENCEBAR_READY"]
+        ?? UserDefaults.standard.string(forKey: "ReadyFolder")
+    guard let raw = raw, !raw.isEmpty else { return nil }
+    return (raw as NSString).expandingTildeInPath
+}()
 /// Launched from Finder or at login, an app gets a bare PATH: cadence, claude, node and adb live in Homebrew.
 let toolPath = [home + "/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
                 "/usr/bin", "/bin", "/usr/sbin", "/sbin"].joined(separator: ":")
@@ -100,6 +106,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     var daemon: Process?
+    var quickExits = 0          // daemon exits within a minute of starting, in a row
+    var daemonStarted = Date()
     var runs: [Run] = []
     var schedules: [Schedule] = []
     var schedulesAt = Date.distantPast
@@ -173,14 +181,28 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.daemon === proc && self.schedulingOn && proc.terminationReason != .exit {
+                // stopDaemon() clears `daemon` first, so a stop the app asked for never lands here. Any other exit
+                // (a crash, or a `kill` from outside) is restarted while scheduling is on. A daemon that keeps
+                // dying within a minute of starting gets three tries, then scheduling is switched off with an alert.
+                if self.daemon === proc && self.schedulingOn {
                     self.daemon = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.startDaemon() }   // crashed: restart
+                    let reason = proc.terminationReason == .exit ? "exited with status \(proc.terminationStatus)" : "crashed (signal \(proc.terminationStatus))"
+                    if let log = FileHandle(forWritingAtPath: daemonLog) {
+                        log.seekToEndOfFile()
+                        log.write("--- daemon \(reason) at \(Date()); restarting ---\n".data(using: .utf8)!)
+                    }
+                    self.quickExits = Date().timeIntervalSince(self.daemonStarted) < 60 ? self.quickExits + 1 : 0
+                    if self.quickExits >= 3 {
+                        self.schedulingOn = false
+                        self.alert("Cadence keeps stopping", "The scheduler \(reason) three times in a row right after starting. Scheduling is off; see ~/.cadence/daemon.log.")
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.startDaemon() }
+                    }
                 }
                 self.render()
             }
         }
-        do { try p.run(); daemon = p } catch { alert("Could not start cadence", "\(error)") }
+        do { try p.run(); daemon = p; daemonStarted = Date() } catch { alert("Could not start cadence", "\(error)") }
         render()
     }
 
@@ -348,7 +370,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(.separator())
             sub.addItem(action("Show details (TUI)", #selector(details(_:)), run.id))
             sub.addItem(action("Show log", #selector(showLog(_:)), run.id))
-            sub.addItem(action("Open ready folder", #selector(openReady), run.id))
+            if readyDir != nil { sub.addItem(action("Open ready folder", #selector(openReady), run.id)) }
             m.submenu = sub
             menu.addItem(m)
         }
@@ -388,7 +410,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tui = action("Open cadence TUI…", #selector(openTUI(_:)), 0)
         tui.keyEquivalent = "t"
         menu.addItem(tui)
-        menu.addItem(action("Open ready folder", #selector(openReady), 0))
+        if readyDir != nil { menu.addItem(action("Open ready folder", #selector(openReady), 0)) }
         menu.addItem(action("Open workflows folder", #selector(openWorkflows), 0))
         menu.addItem(action("Open daemon log", #selector(openLog), 0))
         menu.addItem(.separator())
@@ -525,7 +547,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         try? p.run()
     }
 
-    @objc func openReady() { open(readyDir) }
+    @objc func openReady() { if let d = readyDir { open(d) } }
     @objc func openWorkflows() { open(workflowsDir) }
     @objc func openLog() { open(daemonLog) }
     func open(_ path: String) { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }

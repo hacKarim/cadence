@@ -17,6 +17,7 @@ type View int
 const (
 	ViewRuns View = iota
 	ViewWorkflows
+	ViewCalendar
 )
 
 // Focus names the pane that keyboard input goes to.
@@ -55,6 +56,12 @@ type Screen struct {
 	// The Workflows tab.
 	Workflows []Workflow
 	WfSel     int
+
+	// The Calendar tab: the week shown, as weeks from this one, and what it
+	// is drawn from.
+	Week int
+	Defs []Definition
+	Runs []store.Run
 
 	Daemons  []store.Daemon // the schedulers that are up
 	NeedsYou bool           // the selected run waits for approval
@@ -104,6 +111,8 @@ func Layout(s Screen) Geometry {
 	g := Geometry{PaneY: 1, PaneH: h - 2}
 	onSide := s.View == ViewWorkflows || s.Focus == FocusRuns
 	switch {
+	case s.View == ViewCalendar:
+		g.MainW = w
 	case w >= minTwoPaneWidth:
 		g.SideW = sideWidth
 		if w < 110 {
@@ -179,6 +188,7 @@ const (
 	brandText = " cadence "
 	tabRuns   = " 1 Runs "
 	tabFlows  = " 2 Workflows "
+	tabCal    = " 3 Calendar "
 )
 
 // Zone is the kind of thing under a screen position.
@@ -208,7 +218,10 @@ func HitTest(s Screen, x, y int) Hit {
 	if y == 0 {
 		runsX := lipgloss.Width(brandText) + 1
 		flowsX := runsX + lipgloss.Width(tabRuns) + 1
+		calX := flowsX + lipgloss.Width(tabFlows) + 1
 		switch {
+		case x >= calX && x < calX+lipgloss.Width(tabCal):
+			return Hit{Zone: ZoneTab, Tab: ViewCalendar, Index: -1}
 		case x >= runsX && x < runsX+lipgloss.Width(tabRuns):
 			return Hit{Zone: ZoneTab, Tab: ViewRuns, Index: -1}
 		case x >= flowsX && x < flowsX+lipgloss.Width(tabFlows):
@@ -282,6 +295,8 @@ func Render(s Screen) string {
 			lines = []string{styleBad.Render("error: " + s.Err.Error())}
 		case s.View == ViewWorkflows:
 			lines = workflowLines(s, cw)
+		case s.View == ViewCalendar:
+			lines = CalendarLines(s, cw, g.PaneH-2)
 		default:
 			lines = runLines(s, g, cw)
 		}
@@ -304,7 +319,7 @@ func headerLeft(s Screen) (text string, schedX, schedW int) {
 		}
 		return styleTabOff.Render(text)
 	}
-	left := styleBrand.Render(brandText) + " " + tab(tabRuns, ViewRuns) + " " + tab(tabFlows, ViewWorkflows)
+	left := styleBrand.Render(brandText) + " " + tab(tabRuns, ViewRuns) + " " + tab(tabFlows, ViewWorkflows) + " " + tab(tabCal, ViewCalendar)
 
 	t := s.Totals
 	counts := []string{styleGood.Render(fmt.Sprintf("✓ %d", t.OK))}
@@ -352,7 +367,11 @@ func renderHeader(s Screen) string {
 		return spread(left, right, s.Width)
 	}
 	// Too narrow for everything: the totals of the history give way first.
-	if short := styleDim.Render(fmt.Sprintf("sandbox %s ", s.Backend)); lipgloss.Width(left)+lipgloss.Width(short) < s.Width {
+	short := styleDim.Render(fmt.Sprintf("sandbox %s ", s.Backend))
+	if !s.Enforced {
+		short = styleWarn.Render("sandbox not enforced ") // never dropped for room: it is a safety warning
+	}
+	if lipgloss.Width(left)+lipgloss.Width(short) < s.Width {
 		return spread(left, short, s.Width)
 	}
 	return fit(left, s.Width)
@@ -372,6 +391,8 @@ func renderFooter(s Screen) string {
 		hint = "type to filter by workflow · enter keep · esc clear"
 	case s.View == ViewWorkflows:
 		hint = "↑↓ select · enter show its runs · 1 runs · r refresh"
+	case s.View == ViewCalendar:
+		hint = "←→ week · t this week · 1 runs · 2 workflows"
 	case s.NeedsYou:
 		hint = "this run waits for you: a approve and continue · x reject · v view · ↑↓ select"
 	case s.Focus == FocusRuns:
@@ -399,7 +420,8 @@ func helpLines() []string {
 		key("g  G", "jump to the top or bottom"),
 		"",
 		styleDim.Render("Views"),
-		key("1  2", "the Runs tab and the Workflows tab"),
+		key("1  2  3", "the Runs, Workflows and Calendar tabs"),
+		key("← →  t", "in the calendar: previous or next week, this week"),
 		key("f", "filter runs: all → failed → ok → active"),
 		key("o", "group runs: day → workflow → harness → state → trigger → origin → none"),
 		key("/", "search runs by workflow name"),
