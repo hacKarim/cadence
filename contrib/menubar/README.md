@@ -28,4 +28,6 @@ open ~/Applications/CadenceBar.app
   install`).
 - `CadenceBar --check` prints the schedule and recent runs without opening the menu bar;
   `CadenceBar --render-icons DIR` writes each state's icon as a PNG.
-- `CADENCEBAR_READY` sets the folder behind "Open ready folder".
+- "Open ready folder" appears once you name a folder for your workflows' results: `CADENCEBAR_READY`, or
+  `defaults write com.cadence.menubar ReadyFolder ~/path/to/results` (an app opened from Finder does not see shell
+  variables).

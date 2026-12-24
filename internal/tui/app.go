@@ -36,6 +36,7 @@ type Model struct {
 	selID  int64
 	follow bool
 	wfName string
+	week   int // the calendar's week, as weeks from this one
 
 	filter    Filter
 	group     Group
@@ -147,7 +148,7 @@ func (m Model) reload() tea.Msg {
 	// in progress that nothing is doing. An error only means it is not known.
 	_, _ = m.st.SweepInterrupted()
 	_, _ = m.st.ExpireBlocked(time.Now())
-	runs, err := m.st.ListRuns("", 500)
+	runs, err := m.st.ListRuns("", 3000) // enough for the calendar to show past weeks of an every-15-minutes job
 	if err != nil {
 		return loadedMsg{err: err}
 	}
@@ -292,6 +293,22 @@ func (m Model) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.view == ViewCalendar {
+		switch msg.String() {
+		case "left", "h", "pgup":
+			m.week--
+			return m, nil
+		case "right", "l", "pgdown", " ":
+			m.week++
+			return m, nil
+		case "t", "home", "g":
+			m.week = 0
+			return m, nil
+		case "esc", "backspace":
+			m.view = ViewRuns
+			return m, nil
+		}
+	}
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
@@ -301,6 +318,8 @@ func (m Model) key(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view = ViewRuns
 	case "2", "w":
 		m.view = ViewWorkflows
+	case "3", "c":
+		m.view = ViewCalendar
 	case "up", "k":
 		return m.move(-1)
 	case "down", "j":
@@ -652,6 +671,7 @@ func (m Model) screen() Screen {
 		Tree: m.tree, StepSel: m.stepSel, Pane: m.currentPane(), Daemons: m.daemons, Output: m.output, OutScroll: m.outScroll, Focus: m.focus,
 		Filter: m.filter, Group: m.group, Search: m.search, Searching: m.searching,
 		Workflows: m.flows, WfSel: m.wfSel(),
+		Week: m.week, Defs: m.defs, Runs: m.runs,
 		Prompt: m.prompt(), Notice: m.notice, NeedsYou: m.needsYou(),
 		Totals:  Sum(m.runs, m.sums).WithNotes(m.runs, m.notes),
 		Backend: m.backend, Enforced: m.enforced, Now: time.Now(), Err: m.err,

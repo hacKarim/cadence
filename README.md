@@ -14,6 +14,12 @@ opencode. It runs agent workflows from cron, keeps each step inside an
 OS-enforced sandbox, waits out usage limits and resumes the same session, and
 shows every run in a terminal interface. One Go binary, no Docker, no cloud.
 
+Want an agent that works on its own and comes back to you, like
+[Claude Duet](https://claude.com/resources/webinars/meet-claude-duet), but
+running on your own machine, on your own schedule, with your own tools?
+`cadence` is the open-source, self-hosted engine for that:
+[see how](#build-a-self-hosted-claude-duet-alternative).
+
 ![The cadence terminal interface: the scheduler is up, one run waits on a usage limit, one waits for approval, and the selected run shows its steps, on two agent backends, as a graph](docs/images/runs-flow.png)
 
 ## What you can do with it
@@ -56,6 +62,34 @@ Mark a step `approval` and the run stops there until you answer, from the
 command line, the interface or the macOS menu bar. Everything before it has
 already run; nothing after it does without you.
 
+### Build a self-hosted Claude Duet alternative
+
+[Claude Duet](https://claude.com/resources/webinars/meet-claude-duet) is
+Anthropic's hosted, proactive agent: it checks your email, calendar and chats
+every few hours, starts tasks on its own, asks before anything risky, and
+sends you a morning brief. `cadence` gives you the same loop as open source,
+on hardware you control:
+
+| A proactive agent needs | In `cadence` |
+|---|---|
+| to check things on its own | a workflow on a cron: every minute, every hour, every morning |
+| to act without being prompted | agent steps (Claude Code or opencode) that read what the check found and do the work |
+| to ask before risky actions | `approval` steps: the run waits for your yes, from the terminal, the interface or the menu bar |
+| standing permissions for routine work | steps without an approval run on their own; you choose which ones |
+| to stay contained | every step in an OS-enforced sandbox, with only the inputs it declared |
+| a task list and history | the terminal interface: every run, what needs you, a week calendar of what ran and what is planned |
+| a morning brief | a scheduled workflow that writes it and notifies you |
+
+What you get that a hosted agent does not give you: any tool your machine can
+run (a script, a CLI, a browser, a local app), your data
+staying on your machine, workflows you can read and version in git, and the
+agent CLI and subscription you already pay for.
+
+What you give up: `cadence` has no connector marketplace, no chat app and no
+cloud computer. You write the checks yourself (a shell step is enough), it
+runs only while your machine is on, and it reaches you through notifications,
+not a conversation.
+
 ### Watch it from the macOS menu bar
 
 CadenceBar (`contrib/menubar`) runs the scheduler from the menu bar, as a
@@ -71,18 +105,18 @@ Each of these is good at something, and several do things `cadence` does
 not. The table says what each one's documentation describes, including where
 `cadence` comes up short.
 
-| | `claude -p` in cron | Claude Code [`/goal`](https://code.claude.com/docs/en/goal) | [ralph-claude-code](https://github.com/frankbria/ralph-claude-code) | [claude-auto-resume](https://github.com/terryso/claude-auto-resume) | [claude-code-scheduler](https://github.com/jshchnz/claude-code-scheduler) | [Nightshift](https://github.com/marcus/nightshift) | [OpenClaw](https://docs.openclaw.ai/cron-jobs) | **cadence** |
-|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| **Runs on a schedule** | ✅ | ❌ | ❌ | ❌ | ✅ native OS schedulers | ✅ | ✅ | ✅ |
-| **Keeps working until the task is done** | ❌ | ✅ | ✅ | ❌ | ❌ | ❔ | ❔ | ❌ runs each step once |
-| **Multi-step workflows** | ❌ | ❌ | ❌ | ❌ | ❌ | ⚠️ a set of built-in tasks | ❔ | ✅ graph, fan-out, conditions |
-| **Sandbox** | ⚠️ Claude Code's own, opt-in | ⚠️ same | ⚠️ same | ⚠️ same | ⚠️ same | ❔ | ⚠️ Docker, opt-in | ✅ on by default, per step; files only, network open |
-| **At a usage limit** | ❔ | ⚠️ waits while the session stays open | ✅ waits for the reset | ✅ waits, then resumes | ❔ | ✅ stays under a budget so it is not reached | ⚠️ retries, falls back to another model | ✅ waits, resumes the same session, also after a restart |
-| **Spending budget** | ❔ | ❔ | ⚠️ calls per hour | ❌ | ❔ | ✅ | ❔ | ❌ |
-| **Approval before acting** | ❌ | ✅ permission prompts | ❔ | ❔ | ❔ | ⚠️ results arrive as pull requests | ✅ exec approvals | ✅ approval steps |
-| **Seeing what ran** | ❌ your own logs | ✅ the session | ✅ live tmux dashboard | ❔ | ✅ history and logs commands | ✅ morning report | ✅ web UI with run history | ✅ terminal interface |
-| **Windows** | ✅ | ✅ | ❔ | ❔ | ✅ | ❔ | ❔ | ❌ |
-| **Agents** | Claude | Claude | Claude | Claude | Claude | Claude, Codex, Copilot | its own | Claude, opencode |
+| | `claude -p` in cron | Claude Code [`/goal`](https://code.claude.com/docs/en/goal) | [ralph-claude-code](https://github.com/frankbria/ralph-claude-code) | [claude-auto-resume](https://github.com/terryso/claude-auto-resume) | [claude-code-scheduler](https://github.com/jshchnz/claude-code-scheduler) | [Nightshift](https://github.com/marcus/nightshift) | [OpenClaw](https://docs.openclaw.ai/cron-jobs) | [Claude Duet](https://claude.com/resources/webinars/meet-claude-duet) | **cadence** |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| **Runs on a schedule** | ✅ | ❌ | ❌ | ❌ | ✅ native OS schedulers | ✅ | ✅ | ✅ scheduled tasks, checks every few hours | ✅ |
+| **Keeps working until the task is done** | ❌ | ✅ | ✅ | ❌ | ❌ | ❔ | ❔ | ✅ in its cloud computer | ❌ runs each step once |
+| **Multi-step workflows** | ❌ | ❌ | ❌ | ❌ | ❌ | ⚠️ a set of built-in tasks | ❔ | ⚠️ it plans the steps; you do not define them | ✅ graph, fan-out, conditions |
+| **Sandbox** | ⚠️ Claude Code's own, opt-in | ⚠️ same | ⚠️ same | ⚠️ same | ⚠️ same | ❔ | ⚠️ Docker, opt-in | ✅ its own cloud computer | ✅ on by default, per step; files only, network open |
+| **At a usage limit** | ❔ | ⚠️ waits while the session stays open | ✅ waits for the reset | ✅ waits, then resumes | ❔ | ✅ stays under a budget so it is not reached | ⚠️ retries, falls back to another model | ❔ shares your Claude plan limits | ✅ waits, resumes the same session, also after a restart |
+| **Spending budget** | ❔ | ❔ | ⚠️ calls per hour | ❌ | ❔ | ✅ | ❔ | ❔ | ❌ |
+| **Approval before acting** | ❌ | ✅ permission prompts | ❔ | ❔ | ❔ | ⚠️ results arrive as pull requests | ✅ exec approvals | ✅ before sending, paying, signing, deleting | ✅ approval steps |
+| **Seeing what ran** | ❌ your own logs | ✅ the session | ✅ live tmux dashboard | ❔ | ✅ history and logs commands | ✅ morning report | ✅ web UI with run history | ✅ Tasks tab in its app | ✅ terminal interface |
+| **Windows** | ✅ | ✅ | ❔ | ❔ | ✅ | ❔ | ❔ | ⚠️ web, iOS, Android and Mac apps | ❌ |
+| **Agents** | Claude | Claude | Claude | Claude | Claude | Claude, Codex, Copilot | its own | Claude (Opus 5.5) | Claude, opencode |
 
 ✅ yes · ⚠️ partly, as noted · ❌ no · ❔ not found in the project's
 documentation, which is not the same as no. Read in December 2026; none of the
@@ -100,7 +134,10 @@ output and has not yet met a live limit.
   claude-code-scheduler;
 - you want maintenance pull requests that stay inside a spending budget:
   Nightshift;
-- you want a whole assistant with chat channels and a web UI: OpenClaw.
+- you want a whole assistant with chat channels and a web UI: OpenClaw;
+- you want a hosted agent that reads your email, calendar and chats through
+  thousands of connectors and talks to you in an app, with nothing to run:
+  Claude Duet.
 
 **Pick `cadence` when** the work is several steps, runs with nobody watching,
 and you want each step contained by default and the whole run visible
@@ -245,6 +282,13 @@ CLI and subscription you already use.
 **Which agents does it work with?**
 The Claude CLI by default and opencode per step or per workflow. One workflow
 can use both.
+
+**Is cadence an open-source alternative to Claude Duet?**
+For the engine, yes: scheduled checks, agents that act on what they find,
+approval before risky steps, a sandbox and a record of every run, all
+self-hosted. It is not a hosted assistant: there is no chat app or connector
+marketplace, and it runs only while your machine is on. `cadence` is an
+independent project, not affiliated with Anthropic.
 
 **Does it see sessions I started myself in Claude Code?**
 Not yet. It manages the agents it launches.
